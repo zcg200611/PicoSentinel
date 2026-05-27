@@ -1,0 +1,48 @@
+# Build output
+build/
+cmake-build-*/
+app/build/
+app/build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.exe
+
+# Runtime output
+logs/
+app/logs/
+test_images/results/*
+!test_images/results/README.md
+
+# Large model artifacts
+models/original/*
+models/onnx/*
+models/rknn/*
+!models/original/README.md
+!models/onnx/README.md
+!models/rknn/README.md
+
+# SDK and third-party drops
+third_party/*
+!third_party/.gitkeep
+!third_party/README.md
+toolchains/rv1106.cmake
+
+# Local configuration and editor files
+*.local
+*.bak
+*.tmp
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

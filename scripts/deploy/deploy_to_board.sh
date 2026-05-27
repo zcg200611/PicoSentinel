@@ -1,0 +1,58 @@
+#!/bin/sh
+
+set -eu
+
+BOARD_IP="${1:-172.32.0.93}"
+REMOTE_DIR="/opt/luckfox-ai-security"
+REMOTE_USER="${REMOTE_USER:-root}"
+
+BIN="app/build-rv1106/security-terminal"
+CONFIG="config/app/security-terminal.ini"
+MODEL="models/rknn/security_detect.rknn"
+LABELS="models/labels/security_labels.txt"
+TEST_IMAGE="test_images/raw/test.jpg"
+RKNN_LIB="third_party/rknn/lib/librknnmrt.so"
+
+for required in "$BIN" "$CONFIG" "$MODEL" "$LABELS"; do
+    if [ ! -f "$required" ]; then
+        echo "missing required file: $required" >&2
+        exit 1
+    fi
+done
+
+# SSH 多路复用：建立一条常驻连接，后续 scp/ssh 全部复用，只输一次密码。
+CTRL_SOCKET="/tmp/luckfox-deploy-$$"
+TARGET="$REMOTE_USER@$BOARD_IP"
+
+cleanup() {
+    ssh -S "$CTRL_SOCKET" -O exit "$TARGET" 2>/dev/null || true
+    rm -f "$CTRL_SOCKET"
+}
+trap cleanup EXIT
+
+echo "connecting to $TARGET (password once) ..."
+ssh -M -S "$CTRL_SOCKET" -Nf "$TARGET"
+
+scp_opts="-o ControlPath=$CTRL_SOCKET"
+
+echo "Deploy target: $TARGET:$REMOTE_DIR"
+ssh $scp_opts "$TARGET" "mkdir -p '$REMOTE_DIR/bin' '$REMOTE_DIR/config' '$REMOTE_DIR/models' '$REMOTE_DIR/test_images' '$REMOTE_DIR/logs/events' '$REMOTE_DIR/lib'"
+
+scp $scp_opts "$BIN"    "$TARGET:$REMOTE_DIR/bin/security-terminal"
+scp $scp_opts "$CONFIG" "$TARGET:$REMOTE_DIR/config/security-terminal.ini"
+scp $scp_opts "$MODEL"  "$TARGET:$REMOTE_DIR/models/security_detect.rknn"
+scp $scp_opts "$LABELS" "$TARGET:$REMOTE_DIR/models/security_labels.txt"
+
+if [ -f "$TEST_IMAGE" ]; then
+    scp $scp_opts "$TEST_IMAGE" "$TARGET:$REMOTE_DIR/test_images/test.jpg"
+fi
+
+if [ -f "$RKNN_LIB" ]; then
+    scp $scp_opts "$RKNN_LIB" "$TARGET:$REMOTE_DIR/lib/librknnmrt.so"
+fi
+
+ssh $scp_opts "$TARGET" "chmod +x '$REMOTE_DIR/bin/security-terminal'"
+
+echo "Deploy complete."
+echo "Manual test command on board:"
+echo "  LD_LIBRARY_PATH=$REMOTE_DIR/lib:\$LD_LIBRARY_PATH $REMOTE_DIR/bin/security-terminal $REMOTE_DIR/config/security-terminal.ini"
