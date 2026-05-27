@@ -174,6 +174,7 @@ bool Detector::init_rknn()
     model_input_zp_ = input_attr.zp;
     model_input_scale_ = input_attr.scale;
     model_input_size_ = input_attr.size;
+    model_input_size_with_stride_ = input_attr.size_with_stride;
     if (input_attr.fmt == RKNN_TENSOR_NHWC) {
         model_input_h_ = static_cast<int>(input_attr.dims[1]);
         model_input_w_ = static_cast<int>(input_attr.dims[2]);
@@ -192,11 +193,31 @@ bool Detector::init_rknn()
               << " qnt=" << get_qnt_type_string(input_attr.qnt_type)
               << " zp=" << input_attr.zp
               << " scale=" << input_attr.scale
-              << " size=" << input_attr.size << '\n';
+              << " size=" << input_attr.size
+              << " stride_size=" << input_attr.size_with_stride << '\n';
 
     if (input_attr.type != RKNN_TENSOR_INT8) {
         std::cerr << "unsupported input type: " << get_type_string(input_attr.type) << '\n';
         return false;
+    }
+
+    rknn_tensor_attr native_input_attr;
+    memset(&native_input_attr, 0, sizeof(native_input_attr));
+    native_input_attr.index = 0;
+    ret = rknn_query(ctx, RKNN_QUERY_NATIVE_INPUT_ATTR, &native_input_attr, sizeof(native_input_attr));
+    if (ret == 0) {
+        std::cout << "native input: fmt=" << get_format_string(native_input_attr.fmt)
+                  << " type=" << get_type_string(native_input_attr.type)
+                  << " size=" << native_input_attr.size
+                  << " stride_size=" << native_input_attr.size_with_stride
+                  << " dims=[";
+        for (uint32_t i = 0; i < native_input_attr.n_dims; ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << native_input_attr.dims[i];
+        }
+        std::cout << "]\n";
+    } else {
+        std::cout << "native input query skipped: " << ret << '\n';
     }
 
     if (io_num.n_output < 1) {
@@ -333,28 +354,65 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     int8_t* input_buf = quantize_input_int8(letterboxed, model_input_w_, model_input_h_);
     delete[] letterboxed;
 
-    rknn_input inputs[1];
-    memset(inputs, 0, sizeof(inputs));
-    inputs[0].index = 0;
-    inputs[0].buf = input_buf;
-    inputs[0].size = model_input_size_ > 0
+    const uint32_t tensor_size = model_input_size_ > 0
         ? model_input_size_
         : static_cast<uint32_t>(model_input_w_ * model_input_h_ * 3);
-    // rknn_inputs_set 在当前运行库上会拒绝直通模式，这里使用普通拷贝路径。
-    inputs[0].pass_through = 0;
-    inputs[0].type = static_cast<rknn_tensor_type>(model_input_type_);
-    inputs[0].fmt = static_cast<rknn_tensor_format>(model_input_format_);
+    const uint32_t alloc_size = model_input_size_with_stride_ > tensor_size
+        ? model_input_size_with_stride_
+        : tensor_size;
 
-    int ret = rknn_inputs_set(ctx, 1, inputs);
+    rknn_tensor_mem* input_mem = rknn_create_mem(ctx, alloc_size);
+    if (!input_mem || !input_mem->virt_addr) {
+        std::cerr << "rknn_create_mem failed for input size: " << alloc_size << '\n';
+        delete[] input_buf;
+        return {};
+    }
+
+    memset(input_mem->virt_addr, 0, input_mem->size);
+    memcpy(input_mem->virt_addr, input_buf, tensor_size);
     delete[] input_buf;
+
+    rknn_tensor_attr input_mem_attr;
+    memset(&input_mem_attr, 0, sizeof(input_mem_attr));
+    input_mem_attr.index = 0;
+    input_mem_attr.n_dims = 4;
+    if (model_input_format_ == RKNN_TENSOR_NHWC) {
+        input_mem_attr.dims[0] = 1;
+        input_mem_attr.dims[1] = static_cast<uint32_t>(model_input_h_);
+        input_mem_attr.dims[2] = static_cast<uint32_t>(model_input_w_);
+        input_mem_attr.dims[3] = 3;
+    } else {
+        input_mem_attr.dims[0] = 1;
+        input_mem_attr.dims[1] = 3;
+        input_mem_attr.dims[2] = static_cast<uint32_t>(model_input_h_);
+        input_mem_attr.dims[3] = static_cast<uint32_t>(model_input_w_);
+    }
+    input_mem_attr.n_elems = static_cast<uint32_t>(model_input_w_ * model_input_h_ * 3);
+    input_mem_attr.size = tensor_size;
+    input_mem_attr.size_with_stride = alloc_size;
+    input_mem_attr.fmt = static_cast<rknn_tensor_format>(model_input_format_);
+    input_mem_attr.type = static_cast<rknn_tensor_type>(model_input_type_);
+    input_mem_attr.qnt_type = RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
+    input_mem_attr.zp = model_input_zp_;
+    input_mem_attr.scale = model_input_scale_;
+    input_mem_attr.pass_through = 0;
+
+    int ret = rknn_set_io_mem(ctx, input_mem, &input_mem_attr);
     if (ret < 0) {
-        std::cerr << "rknn_inputs_set failed: " << ret << '\n';
+        std::cerr << "rknn_set_io_mem input failed with pass_through=0: " << ret << '\n';
+        input_mem_attr.pass_through = 1;
+        ret = rknn_set_io_mem(ctx, input_mem, &input_mem_attr);
+    }
+    if (ret < 0) {
+        std::cerr << "rknn_set_io_mem input failed: " << ret << '\n';
+        rknn_destroy_mem(ctx, input_mem);
         return {};
     }
 
     ret = rknn_run(ctx, nullptr);
     if (ret < 0) {
         std::cerr << "rknn_run failed: " << ret << '\n';
+        rknn_destroy_mem(ctx, input_mem);
         return {};
     }
 
@@ -366,11 +424,13 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     ret = rknn_outputs_get(ctx, 1, outputs, nullptr);
     if (ret < 0) {
         std::cerr << "rknn_outputs_get failed: " << ret << '\n';
+        rknn_destroy_mem(ctx, input_mem);
         return {};
     }
 
     std::vector<Detection> results = postprocess(static_cast<float*>(outputs[0].buf), img_w, img_h, lb);
     rknn_outputs_release(ctx, 1, outputs);
+    rknn_destroy_mem(ctx, input_mem);
     return results;
 #else
     (void)rgb_data; (void)img_w; (void)img_h;

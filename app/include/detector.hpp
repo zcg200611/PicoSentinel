@@ -66,6 +66,7 @@ private:
     int model_input_zp_ = 0;
     float model_input_scale_ = 1.0f;
     uint32_t model_input_size_ = 0;
+    uint32_t model_input_size_with_stride_ = 0;
     int model_output_channels_ = 0;
     int model_output_n_pred_ = 0;
     bool rknn_available_ = false;
