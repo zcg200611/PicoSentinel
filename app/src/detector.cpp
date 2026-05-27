@@ -42,6 +42,41 @@ int8_t quantize_u8_to_i8(uint8_t value, float scale, int zero_point)
     return static_cast<int8_t>(clipped);
 }
 
+void print_input_stats(const uint8_t* image, const int8_t* quantized, int w, int h)
+{
+    const int total = w * h * 3;
+    int min_u8 = 255;
+    int max_u8 = 0;
+    int min_i8 = 127;
+    int max_i8 = -128;
+    long long sum_u8 = 0;
+    long long sum_i8 = 0;
+
+    for (int i = 0; i < total; ++i) {
+        const int u8_value = image[i];
+        const int i8_value = quantized[i];
+        min_u8 = std::min(min_u8, u8_value);
+        max_u8 = std::max(max_u8, u8_value);
+        min_i8 = std::min(min_i8, i8_value);
+        max_i8 = std::max(max_i8, i8_value);
+        sum_u8 += u8_value;
+        sum_i8 += i8_value;
+    }
+
+    const double inv_total = total > 0 ? 1.0 / static_cast<double>(total) : 0.0;
+    const int center = ((h / 2) * w + (w / 2)) * 3;
+    std::cout << "input stats: u8[min=" << min_u8
+              << ", max=" << max_u8
+              << ", mean=" << sum_u8 * inv_total
+              << "] int8[min=" << min_i8
+              << ", max=" << max_i8
+              << ", mean=" << sum_i8 * inv_total
+              << "] center_rgb=("
+              << static_cast<int>(image[center + 0]) << ","
+              << static_cast<int>(image[center + 1]) << ","
+              << static_cast<int>(image[center + 2]) << ")\n";
+}
+
 // 单通道双线性插值缩放
 void resize_channel(const uint8_t* src, int src_w, int src_h,
                     uint8_t* dst, int dst_w, int dst_h, int channel, int c)
@@ -264,6 +299,12 @@ bool Detector::init_rknn()
         info.scale = output_attr.scale;
         info.size = output_attr.size;
         info.size_with_stride = output_attr.size_with_stride;
+        info.storage_format = output_attr.fmt;
+        info.storage_type = output_attr.type;
+        info.storage_zero_point = output_attr.zp;
+        info.storage_scale = output_attr.scale;
+        info.storage_size = output_attr.size;
+        info.storage_size_with_stride = output_attr.size_with_stride;
         if (output_attr.n_dims >= 4 && output_attr.fmt == RKNN_TENSOR_NHWC) {
             info.height = static_cast<int>(output_attr.dims[1]);
             info.width = static_cast<int>(output_attr.dims[2]);
@@ -277,8 +318,6 @@ bool Detector::init_rknn()
             info.height = static_cast<int>(output_attr.dims[2]);
             info.width = 1;
         }
-        output_tensors_.push_back(info);
-
         rknn_tensor_attr native_output_attr;
         memset(&native_output_attr, 0, sizeof(native_output_attr));
         native_output_attr.index = output_index;
@@ -287,6 +326,9 @@ bool Detector::init_rknn()
             std::cout << "native output[" << output_index << "]: "
                       << "fmt=" << get_format_string(native_output_attr.fmt)
                       << " type=" << get_type_string(native_output_attr.type)
+                      << " qnt=" << get_qnt_type_string(native_output_attr.qnt_type)
+                      << " zp=" << native_output_attr.zp
+                      << " scale=" << native_output_attr.scale
                       << " size=" << native_output_attr.size
                       << " stride_size=" << native_output_attr.size_with_stride
                       << " dims=[";
@@ -295,7 +337,23 @@ bool Detector::init_rknn()
                 std::cout << native_output_attr.dims[i];
             }
             std::cout << "]\n";
+
+            info.storage_format = native_output_attr.fmt;
+            info.storage_type = native_output_attr.type;
+            if (native_output_attr.scale > 0.0f) {
+                info.storage_zero_point = native_output_attr.zp;
+                info.storage_scale = native_output_attr.scale;
+            }
+            info.storage_size = native_output_attr.size;
+            info.storage_size_with_stride = native_output_attr.size_with_stride;
+            if (native_output_attr.fmt == RKNN_TENSOR_NC1HWC2 && native_output_attr.n_dims >= 5) {
+                info.storage_c1 = static_cast<int>(native_output_attr.dims[1]);
+                info.storage_height = static_cast<int>(native_output_attr.dims[2]);
+                info.storage_width = static_cast<int>(native_output_attr.dims[3]);
+                info.storage_c2 = static_cast<int>(native_output_attr.dims[4]);
+            }
         }
+        output_tensors_.push_back(info);
     }
 
     if (output_tensors_.size() == 1) {
@@ -400,6 +458,7 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
 
     // RV1106 当前运行库不接受 UINT8 自动转换，先手动量化成模型需要的 INT8 张量。
     int8_t* input_buf = quantize_input_int8(letterboxed, model_input_w_, model_input_h_);
+    print_input_stats(letterboxed, input_buf, model_input_w_, model_input_h_);
     delete[] letterboxed;
 
     const uint32_t tensor_size = model_input_size_ > 0
@@ -443,12 +502,12 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     input_mem_attr.qnt_type = RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
     input_mem_attr.zp = model_input_zp_;
     input_mem_attr.scale = model_input_scale_;
-    input_mem_attr.pass_through = 0;
+    input_mem_attr.pass_through = 1;
 
     int ret = rknn_set_io_mem(ctx, input_mem, &input_mem_attr);
     if (ret < 0) {
-        std::cerr << "rknn_set_io_mem input failed with pass_through=0: " << ret << '\n';
-        input_mem_attr.pass_through = 1;
+        std::cerr << "rknn_set_io_mem input failed with pass_through=1: " << ret << '\n';
+        input_mem_attr.pass_through = 0;
         ret = rknn_set_io_mem(ctx, input_mem, &input_mem_attr);
     }
     if (ret < 0) {
@@ -461,7 +520,10 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     output_mems.reserve(output_tensors_.size());
     for (size_t i = 0; i < output_tensors_.size(); ++i) {
         const OutputTensorInfo& info = output_tensors_[i];
-        const uint32_t output_size = info.size_with_stride > info.size ? info.size_with_stride : info.size;
+        const uint32_t output_tensor_size = info.storage_size > 0 ? info.storage_size : info.size;
+        const uint32_t output_size = info.storage_size_with_stride > output_tensor_size
+            ? info.storage_size_with_stride
+            : output_tensor_size;
         rknn_tensor_mem* output_mem = rknn_create_mem(ctx, output_size);
         if (!output_mem || !output_mem->virt_addr) {
             std::cerr << "rknn_create_mem failed for output[" << i << "] size: " << output_size << '\n';
@@ -474,32 +536,40 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
         rknn_tensor_attr output_mem_attr;
         memset(&output_mem_attr, 0, sizeof(output_mem_attr));
         output_mem_attr.index = static_cast<uint32_t>(i);
-        output_mem_attr.n_dims = 4;
-        if (info.format == RKNN_TENSOR_NHWC) {
+        if (info.storage_format == RKNN_TENSOR_NC1HWC2) {
+            output_mem_attr.n_dims = 5;
+            output_mem_attr.dims[0] = 1;
+            output_mem_attr.dims[1] = static_cast<uint32_t>(info.storage_c1);
+            output_mem_attr.dims[2] = static_cast<uint32_t>(info.storage_height > 0 ? info.storage_height : info.height);
+            output_mem_attr.dims[3] = static_cast<uint32_t>(info.storage_width > 0 ? info.storage_width : info.width);
+            output_mem_attr.dims[4] = static_cast<uint32_t>(info.storage_c2);
+        } else if (info.storage_format == RKNN_TENSOR_NHWC) {
+            output_mem_attr.n_dims = 4;
             output_mem_attr.dims[0] = 1;
             output_mem_attr.dims[1] = static_cast<uint32_t>(info.height);
             output_mem_attr.dims[2] = static_cast<uint32_t>(info.width);
             output_mem_attr.dims[3] = static_cast<uint32_t>(info.channels);
         } else {
+            output_mem_attr.n_dims = 4;
             output_mem_attr.dims[0] = 1;
             output_mem_attr.dims[1] = static_cast<uint32_t>(info.channels);
             output_mem_attr.dims[2] = static_cast<uint32_t>(info.height);
             output_mem_attr.dims[3] = static_cast<uint32_t>(info.width);
         }
         output_mem_attr.n_elems = static_cast<uint32_t>(info.channels * info.height * info.width);
-        output_mem_attr.size = info.size;
+        output_mem_attr.size = output_tensor_size;
         output_mem_attr.size_with_stride = output_size;
-        output_mem_attr.fmt = static_cast<rknn_tensor_format>(info.format);
-        output_mem_attr.type = static_cast<rknn_tensor_type>(info.type);
+        output_mem_attr.fmt = static_cast<rknn_tensor_format>(info.storage_format);
+        output_mem_attr.type = static_cast<rknn_tensor_type>(info.storage_type);
         output_mem_attr.qnt_type = RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
-        output_mem_attr.zp = info.zero_point;
-        output_mem_attr.scale = info.scale;
-        output_mem_attr.pass_through = 0;
+        output_mem_attr.zp = info.storage_zero_point;
+        output_mem_attr.scale = info.storage_scale;
+        output_mem_attr.pass_through = 1;
 
         ret = rknn_set_io_mem(ctx, output_mem, &output_mem_attr);
         if (ret < 0) {
-            std::cerr << "rknn_set_io_mem output[" << i << "] failed with pass_through=0: " << ret << '\n';
-            output_mem_attr.pass_through = 1;
+            std::cerr << "rknn_set_io_mem output[" << i << "] failed with pass_through=1: " << ret << '\n';
+            output_mem_attr.pass_through = 0;
             ret = rknn_set_io_mem(ctx, output_mem, &output_mem_attr);
         }
         if (ret < 0) {
@@ -528,15 +598,33 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
         const OutputTensorInfo& info = output_tensors_[i];
         const size_t elem_count = static_cast<size_t>(info.channels) * info.height * info.width;
         std::vector<float> values(elem_count);
-        if (info.type == RKNN_TENSOR_INT8) {
+        if (info.storage_type == RKNN_TENSOR_INT8) {
             const auto* src = static_cast<const int8_t*>(output_mems[i]->virt_addr);
-            for (size_t j = 0; j < elem_count; ++j) {
-                values[j] = (static_cast<int>(src[j]) - info.zero_point) * info.scale;
+            if (info.storage_format == RKNN_TENSOR_NC1HWC2) {
+                const int storage_h = info.storage_height > 0 ? info.storage_height : info.height;
+                const int storage_w = info.storage_width > 0 ? info.storage_width : info.width;
+                const int storage_c2 = info.storage_c2 > 0 ? info.storage_c2 : 16;
+                for (int c = 0; c < info.channels; ++c) {
+                    const int c1 = c / storage_c2;
+                    const int c2 = c % storage_c2;
+                    for (int y = 0; y < info.height; ++y) {
+                        for (int x = 0; x < info.width; ++x) {
+                            // RKNN native 输出按 NC1HWC2 排列，需要还原为后处理使用的 NCHW。
+                            const size_t src_index = (((static_cast<size_t>(c1) * storage_h + y) * storage_w + x) * storage_c2 + c2);
+                            const size_t dst_index = (static_cast<size_t>(c) * info.height + y) * info.width + x;
+                            values[dst_index] = (static_cast<int>(src[src_index]) - info.storage_zero_point) * info.storage_scale;
+                        }
+                    }
+                }
+            } else {
+                for (size_t j = 0; j < elem_count; ++j) {
+                    values[j] = (static_cast<int>(src[j]) - info.storage_zero_point) * info.storage_scale;
+                }
             }
-        } else if (info.type == RKNN_TENSOR_UINT8) {
+        } else if (info.storage_type == RKNN_TENSOR_UINT8) {
             const auto* src = static_cast<const uint8_t*>(output_mems[i]->virt_addr);
             for (size_t j = 0; j < elem_count; ++j) {
-                values[j] = (static_cast<int>(src[j]) - info.zero_point) * info.scale;
+                values[j] = (static_cast<int>(src[j]) - info.storage_zero_point) * info.storage_scale;
             }
         } else {
             const auto* src = static_cast<const float*>(output_mems[i]->virt_addr);

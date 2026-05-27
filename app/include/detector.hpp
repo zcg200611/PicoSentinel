@@ -31,6 +31,16 @@ struct OutputTensorInfo {
     float scale = 1.0f;
     uint32_t size = 0;
     uint32_t size_with_stride = 0;
+    int storage_format = 0;
+    int storage_type = 0;
+    int storage_zero_point = 0;
+    float storage_scale = 1.0f;
+    uint32_t storage_size = 0;
+    uint32_t storage_size_with_stride = 0;
+    int storage_c1 = 0;
+    int storage_height = 0;
+    int storage_width = 0;
+    int storage_c2 = 0;
 };
 
 class Detector {
