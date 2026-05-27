@@ -19,9 +19,15 @@
 namespace {
 
 constexpr int kCocoPersonClassId = 0;
+constexpr int kYolov8RegMax = 16;
 
 float clamp(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+float sigmoid(float value)
+{
+    return 1.0f / (1.0f + std::exp(-value));
 }
 
 int8_t quantize_u8_to_i8(uint8_t value, float scale, int zero_point)
@@ -65,7 +71,7 @@ void resize_channel(const uint8_t* src, int src_w, int src_h,
     }
 }
 
-} // namespace
+} // 命名空间结束
 
 // ---------------------------------------------------------------------------
 // 检测器
@@ -224,40 +230,61 @@ bool Detector::init_rknn()
         std::cerr << "no output tensors\n";
         return false;
     }
+    model_output_count_ = static_cast<int>(io_num.n_output);
 
-    // 查询输出属性
-    rknn_tensor_attr output_attr;
-    memset(&output_attr, 0, sizeof(output_attr));
-    output_attr.index = 0;
-    ret = rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &output_attr, sizeof(output_attr));
-    if (ret != 0) {
-        std::cerr << "rknn_query OUTPUT_ATTR failed: " << ret << '\n';
-        return false;
+    output_tensors_.clear();
+    for (uint32_t output_index = 0; output_index < io_num.n_output; ++output_index) {
+        rknn_tensor_attr output_attr;
+        memset(&output_attr, 0, sizeof(output_attr));
+        output_attr.index = output_index;
+        ret = rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &output_attr, sizeof(output_attr));
+        if (ret != 0) {
+            std::cerr << "rknn_query OUTPUT_ATTR failed: " << ret << '\n';
+            return false;
+        }
+
+        std::cout << "output[" << output_index << "]: " << output_attr.n_elems << " elems, "
+                  << output_attr.size << " bytes"
+                  << " fmt=" << get_format_string(output_attr.fmt)
+                  << " type=" << get_type_string(output_attr.type)
+                  << " dims=[";
+        for (uint32_t i = 0; i < output_attr.n_dims; ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << output_attr.dims[i];
+        }
+        std::cout << "]\n";
+
+        OutputTensorInfo info;
+        info.format = output_attr.fmt;
+        info.type = output_attr.type;
+        info.zero_point = output_attr.zp;
+        info.scale = output_attr.scale;
+        info.size = output_attr.size;
+        info.size_with_stride = output_attr.size_with_stride;
+        if (output_attr.n_dims >= 4 && output_attr.fmt == RKNN_TENSOR_NHWC) {
+            info.height = static_cast<int>(output_attr.dims[1]);
+            info.width = static_cast<int>(output_attr.dims[2]);
+            info.channels = static_cast<int>(output_attr.dims[3]);
+        } else if (output_attr.n_dims >= 4) {
+            info.channels = static_cast<int>(output_attr.dims[1]);
+            info.height = static_cast<int>(output_attr.dims[2]);
+            info.width = static_cast<int>(output_attr.dims[3]);
+        } else if (output_attr.n_dims >= 3) {
+            info.channels = static_cast<int>(output_attr.dims[1]);
+            info.height = static_cast<int>(output_attr.dims[2]);
+            info.width = 1;
+        }
+        output_tensors_.push_back(info);
     }
 
-    std::cout << "output: " << output_attr.n_elems << " elems, "
-              << output_attr.size << " bytes"
-              << " fmt=" << get_format_string(output_attr.fmt)
-              << " type=" << get_type_string(output_attr.type) << '\n';
-
-    std::cout << "output dims: [";
-    for (uint32_t i = 0; i < output_attr.n_dims; ++i) {
-        if (i > 0) std::cout << ", ";
-        std::cout << output_attr.dims[i];
+    if (output_tensors_.size() == 1) {
+        model_output_channels_ = output_tensors_[0].channels;
+        model_output_n_pred_ = output_tensors_[0].height;
+        std::cout << "decoded output layout: " << model_output_channels_ << " channels, "
+                  << model_output_n_pred_ << " predictions\n";
+    } else {
+        std::cout << "raw head outputs: " << output_tensors_.size() << '\n';
     }
-    std::cout << "]\n";
-
-    // 从张量维度直接获取输出布局，不用 n_elems 反推。
-    // ONNX 修正之后输出格式固定为 [1, channels, num_predictions, 1]。
-    if (output_attr.n_dims < 3) {
-        std::cerr << "unexpected output dims: " << output_attr.n_dims << '\n';
-        return false;
-    }
-    model_output_channels_ = static_cast<int>(output_attr.dims[1]);
-    model_output_n_pred_   = static_cast<int>(output_attr.dims[2]);
-    std::cout << "output layout: " << model_output_channels_ << " channels, "
-              << model_output_n_pred_ << " predictions"
-              << " (" << (model_output_channels_ - 4) << " classes)\n";
 
     return true;
 #else
@@ -409,27 +436,108 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
         return {};
     }
 
+    std::vector<rknn_tensor_mem*> output_mems;
+    output_mems.reserve(output_tensors_.size());
+    for (size_t i = 0; i < output_tensors_.size(); ++i) {
+        const OutputTensorInfo& info = output_tensors_[i];
+        const uint32_t output_size = info.size_with_stride > info.size ? info.size_with_stride : info.size;
+        rknn_tensor_mem* output_mem = rknn_create_mem(ctx, output_size);
+        if (!output_mem || !output_mem->virt_addr) {
+            std::cerr << "rknn_create_mem failed for output[" << i << "] size: " << output_size << '\n';
+            for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
+            rknn_destroy_mem(ctx, input_mem);
+            return {};
+        }
+        memset(output_mem->virt_addr, 0, output_mem->size);
+
+        rknn_tensor_attr output_mem_attr;
+        memset(&output_mem_attr, 0, sizeof(output_mem_attr));
+        output_mem_attr.index = static_cast<uint32_t>(i);
+        output_mem_attr.n_dims = 4;
+        if (info.format == RKNN_TENSOR_NHWC) {
+            output_mem_attr.dims[0] = 1;
+            output_mem_attr.dims[1] = static_cast<uint32_t>(info.height);
+            output_mem_attr.dims[2] = static_cast<uint32_t>(info.width);
+            output_mem_attr.dims[3] = static_cast<uint32_t>(info.channels);
+        } else {
+            output_mem_attr.dims[0] = 1;
+            output_mem_attr.dims[1] = static_cast<uint32_t>(info.channels);
+            output_mem_attr.dims[2] = static_cast<uint32_t>(info.height);
+            output_mem_attr.dims[3] = static_cast<uint32_t>(info.width);
+        }
+        output_mem_attr.n_elems = static_cast<uint32_t>(info.channels * info.height * info.width);
+        output_mem_attr.size = info.size;
+        output_mem_attr.size_with_stride = output_size;
+        output_mem_attr.fmt = static_cast<rknn_tensor_format>(info.format);
+        output_mem_attr.type = static_cast<rknn_tensor_type>(info.type);
+        output_mem_attr.qnt_type = RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
+        output_mem_attr.zp = info.zero_point;
+        output_mem_attr.scale = info.scale;
+        output_mem_attr.pass_through = 0;
+
+        ret = rknn_set_io_mem(ctx, output_mem, &output_mem_attr);
+        if (ret < 0) {
+            std::cerr << "rknn_set_io_mem output[" << i << "] failed with pass_through=0: " << ret << '\n';
+            output_mem_attr.pass_through = 1;
+            ret = rknn_set_io_mem(ctx, output_mem, &output_mem_attr);
+        }
+        if (ret < 0) {
+            std::cerr << "rknn_set_io_mem output[" << i << "] failed: " << ret << '\n';
+            rknn_destroy_mem(ctx, output_mem);
+            for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
+            rknn_destroy_mem(ctx, input_mem);
+            return {};
+        }
+
+        output_mems.push_back(output_mem);
+    }
+
     ret = rknn_run(ctx, nullptr);
     if (ret < 0) {
         std::cerr << "rknn_run failed: " << ret << '\n';
+        for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
         rknn_destroy_mem(ctx, input_mem);
         return {};
     }
 
-    rknn_output outputs[1];
-    memset(outputs, 0, sizeof(outputs));
-    outputs[0].want_float = 1;
-    outputs[0].index = 0;
-
-    ret = rknn_outputs_get(ctx, 1, outputs, nullptr);
-    if (ret < 0) {
-        std::cerr << "rknn_outputs_get failed: " << ret << '\n';
-        rknn_destroy_mem(ctx, input_mem);
-        return {};
+    std::vector<Detection> results;
+    std::vector<std::vector<float>> dequant_outputs;
+    dequant_outputs.reserve(output_mems.size());
+    for (size_t i = 0; i < output_mems.size(); ++i) {
+        const OutputTensorInfo& info = output_tensors_[i];
+        const size_t elem_count = static_cast<size_t>(info.channels) * info.height * info.width;
+        std::vector<float> values(elem_count);
+        if (info.type == RKNN_TENSOR_INT8) {
+            const auto* src = static_cast<const int8_t*>(output_mems[i]->virt_addr);
+            for (size_t j = 0; j < elem_count; ++j) {
+                values[j] = (static_cast<int>(src[j]) - info.zero_point) * info.scale;
+            }
+        } else if (info.type == RKNN_TENSOR_UINT8) {
+            const auto* src = static_cast<const uint8_t*>(output_mems[i]->virt_addr);
+            for (size_t j = 0; j < elem_count; ++j) {
+                values[j] = (static_cast<int>(src[j]) - info.zero_point) * info.scale;
+            }
+        } else {
+            const auto* src = static_cast<const float*>(output_mems[i]->virt_addr);
+            memcpy(values.data(), src, elem_count * sizeof(float));
+        }
+        dequant_outputs.push_back(std::move(values));
     }
 
-    std::vector<Detection> results = postprocess(static_cast<float*>(outputs[0].buf), img_w, img_h, lb);
-    rknn_outputs_release(ctx, 1, outputs);
+    if (dequant_outputs.size() == 6) {
+        std::vector<const float*> output_ptrs;
+        output_ptrs.reserve(dequant_outputs.size());
+        for (const auto& output : dequant_outputs) {
+            output_ptrs.push_back(output.data());
+        }
+        results = postprocess_raw_heads(output_ptrs, img_w, img_h, lb);
+    } else if (dequant_outputs.size() == 1) {
+        results = postprocess(dequant_outputs[0].data(), img_w, img_h, lb);
+    } else {
+        std::cerr << "unsupported output count: " << dequant_outputs.size() << '\n';
+    }
+
+    for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
     rknn_destroy_mem(ctx, input_mem);
     return results;
 #else
@@ -446,6 +554,105 @@ bool Detector::run_inference(const uint8_t* rgb_data, int img_w, int img_h)
     (void)rgb_data; (void)img_w; (void)img_h;
     return false;
 #endif
+}
+
+float Detector::raw_output_at(const float* output, const OutputTensorInfo& info,
+                              int channel, int y, int x) const
+{
+    if (info.format == RKNN_TENSOR_NHWC) {
+        return output[(y * info.width + x) * info.channels + channel];
+    }
+    return output[(channel * info.height + y) * info.width + x];
+}
+
+std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const float*>& outputs,
+                                                       int orig_w, int orig_h,
+                                                       const LetterboxInfo& lb)
+{
+    if (outputs.size() != 6 || output_tensors_.size() != 6) {
+        std::cerr << "raw head output count mismatch\n";
+        return {};
+    }
+
+    const int strides[3] = {8, 16, 32};
+    std::vector<Box> candidates;
+
+    for (int scale_index = 0; scale_index < 3; ++scale_index) {
+        const int box_index = scale_index * 2;
+        const int cls_index = box_index + 1;
+        const OutputTensorInfo& box_info = output_tensors_[box_index];
+        const OutputTensorInfo& cls_info = output_tensors_[cls_index];
+        const float* box_output = outputs[box_index];
+        const float* cls_output = outputs[cls_index];
+
+        if (!box_output || !cls_output) continue;
+        if (box_info.channels != kYolov8RegMax * 4 || cls_info.channels <= kCocoPersonClassId) {
+            std::cerr << "unexpected raw head shape at scale " << scale_index << '\n';
+            continue;
+        }
+
+        const int grid_h = box_info.height;
+        const int grid_w = box_info.width;
+        const int stride = strides[scale_index];
+
+        for (int y = 0; y < grid_h; ++y) {
+            for (int x = 0; x < grid_w; ++x) {
+                const float score = sigmoid(raw_output_at(cls_output, cls_info, kCocoPersonClassId, y, x));
+                if (score < config_.score_threshold) continue;
+
+                float dist[4] = {0.f, 0.f, 0.f, 0.f};
+                for (int side = 0; side < 4; ++side) {
+                    float max_logit = raw_output_at(box_output, box_info, side * kYolov8RegMax, y, x);
+                    for (int bin = 1; bin < kYolov8RegMax; ++bin) {
+                        max_logit = std::max(max_logit, raw_output_at(box_output, box_info, side * kYolov8RegMax + bin, y, x));
+                    }
+
+                    float sum_exp = 0.0f;
+                    float weighted = 0.0f;
+                    for (int bin = 0; bin < kYolov8RegMax; ++bin) {
+                        const float value = std::exp(raw_output_at(box_output, box_info, side * kYolov8RegMax + bin, y, x) - max_logit);
+                        sum_exp += value;
+                        weighted += value * static_cast<float>(bin);
+                    }
+                    dist[side] = sum_exp > 0.0f ? weighted / sum_exp : 0.0f;
+                }
+
+                const float anchor_x = static_cast<float>(x) + 0.5f;
+                const float anchor_y = static_cast<float>(y) + 0.5f;
+                float x1 = (anchor_x - dist[0]) * stride;
+                float y1 = (anchor_y - dist[1]) * stride;
+                float x2 = (anchor_x + dist[2]) * stride;
+                float y2 = (anchor_y + dist[3]) * stride;
+
+                x1 = (x1 - lb.pad_left) / lb.scale;
+                y1 = (y1 - lb.pad_top) / lb.scale;
+                x2 = (x2 - lb.pad_left) / lb.scale;
+                y2 = (y2 - lb.pad_top) / lb.scale;
+
+                x1 = clamp(x1, 0.f, static_cast<float>(orig_w) - 1.f);
+                y1 = clamp(y1, 0.f, static_cast<float>(orig_h) - 1.f);
+                x2 = clamp(x2, 0.f, static_cast<float>(orig_w) - 1.f);
+                y2 = clamp(y2, 0.f, static_cast<float>(orig_h) - 1.f);
+                if (x2 <= x1 || y2 <= y1) continue;
+
+                candidates.push_back({x1, y1, x2, y2, score, kCocoPersonClassId});
+            }
+        }
+    }
+
+    auto kept = nms(candidates, config_.nms_threshold);
+    std::vector<Detection> result;
+    for (const auto& box : kept) {
+        Detection det;
+        det.label = labels_.empty() ? "person" : labels_[0];
+        det.score = box.score;
+        det.x = static_cast<int>(box.x1);
+        det.y = static_cast<int>(box.y1);
+        det.width = static_cast<int>(box.x2 - box.x1);
+        det.height = static_cast<int>(box.y2 - box.y1);
+        result.push_back(det);
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------

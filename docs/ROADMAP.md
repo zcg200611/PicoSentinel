@@ -24,12 +24,11 @@
 ## M3：模型接入 ✅ (已完成)
 
 - 选型 YOLOv8n，COCO 预训练权重，320x320 输入。
-- 导出 ONNX（opset 12，输出 [1, 84, 2100]）。
-- 转换为 RV1106 可用的 RKNN（INT8 量化，9.1MB）。
-  - DFL Transpose 修复（2-Transpose → 1-Transpose）。
-  - BBox 归一化 + Sigmoid bake-in 保证 INT8 量化精度。
-  - 4D reshape [1,84,N]→[1,84,N,1] 规避 zero-copy bug。
-- C++ detector 完整实现：stb_image 加载 → bilinear resize + letterbox → NCHW 归一化 → RKNN 推理 → 后处理 → NMS → 坐标反算。
+- 导出 ONNX（opset 12），再裁剪为 DFL 之前的 6 个 raw head 输出。
+- 转换为 RV1106 可用的 RKNN（INT8 量化）。
+  - 移除 ONNX/RKNN 图中的 DFL，规避 RV1106 上 `Gather` int64 indices 运行失败。
+  - 输出 `bbox_s8/cls_s8/bbox_s16/cls_s16/bbox_s32/cls_s32`。
+- C++ detector 完整实现：stb_image 加载 → bilinear resize + letterbox → INT8 输入 → RKNN 推理 → DFL 后处理 → NMS → 坐标反算。
 - 板端已交叉编译验证通过（ARM 32-bit, 294K, 链接 librknnmrt）。
 - 当前仅 COCO person（class 0）可检，fire 后续加自定义模型。
 

@@ -21,6 +21,18 @@ struct Box {
     int class_id;
 };
 
+struct OutputTensorInfo {
+    int channels = 0;
+    int height = 0;
+    int width = 0;
+    int format = 0;
+    int type = 0;
+    int zero_point = 0;
+    float scale = 1.0f;
+    uint32_t size = 0;
+    uint32_t size_with_stride = 0;
+};
+
 class Detector {
 public:
     explicit Detector(ModelConfig config);
@@ -51,6 +63,11 @@ private:
     // 后处理
     std::vector<Detection> postprocess(const float* output, int orig_w, int orig_h,
                                        const LetterboxInfo& letterbox);
+    std::vector<Detection> postprocess_raw_heads(const std::vector<const float*>& outputs,
+                                                 int orig_w, int orig_h,
+                                                 const LetterboxInfo& letterbox);
+    float raw_output_at(const float* output, const OutputTensorInfo& info,
+                        int channel, int y, int x) const;
     static float iou(const Box& a, const Box& b);
     static std::vector<Box> nms(const std::vector<Box>& boxes, float threshold);
 
@@ -67,7 +84,9 @@ private:
     float model_input_scale_ = 1.0f;
     uint32_t model_input_size_ = 0;
     uint32_t model_input_size_with_stride_ = 0;
+    int model_output_count_ = 0;
     int model_output_channels_ = 0;
     int model_output_n_pred_ = 0;
+    std::vector<OutputTensorInfo> output_tensors_;
     bool rknn_available_ = false;
 };

@@ -39,15 +39,15 @@ RKNN 模型
 | 字段 | 已投入使用 |
 | --- | --- |
 | 原始模型 | `models/original/yolov8n.pt` (6.3MB, COCO 80类预训练) |
-| ONNX | `models/onnx/yolov8n.onnx` (13MB, opset 12, 320x320) |
-| RKNN | `models/rknn/security_detect.rknn` (9.1MB, INT8量化) |
+| ONNX | `models/onnx/yolov8n_raw.onnx` (由 `yolov8n.onnx` 裁剪 DFL 后生成，6 个 raw head 输出) |
+| RKNN | `models/rknn/security_detect.rknn` (INT8量化，raw head 输出) |
 | 输入尺寸 | `320x320` |
 | 类别 | `person` (COCO class 0, fire 待加) |
 | 量化 | `int8` (asymmetric_affine) |
 | 转换工具 | `rknn-toolkit2==2.3.2` + `onnx==1.18.0` |
-| 转换脚本 | `scripts/model/onnx_to_rknn.py` / `scripts/model/convert_onnx_to_rknn.sh` |
-| RKNN内部内存 | ~11.3MB (11526.5KB total internal) |
-| RKNN权重内存 | ~4.3MB (4267.12KB total weight) |
+| 转换脚本 | `scripts/model/export_yolov8_raw_onnx.py` / `scripts/model/onnx_to_rknn.py` / `scripts/model/convert_onnx_to_rknn.sh` |
+| RKNN内部内存 | raw head 模型约 700KB |
+| RKNN权重内存 | raw head 模型约 3.1MB |
 
 ## 当前 M3 判定
 
@@ -56,8 +56,10 @@ RKNN 模型
 注意事项：
 
 - `models/labels/security_labels.txt` 里虽然预留了 `fire`，但当前 COCO 模型不能做可靠火焰检测。
-- 后处理代码只读取 class 0 的 score，避免把 COCO 其他类别误映射成 `fire`。
+- RKNN 模型输出 YOLOv8 DFL 之前的 raw head：`bbox_s8/cls_s8/bbox_s16/cls_s16/bbox_s32/cls_s32`。
+- C++ 后处理负责 DFL softmax、grid/stride 解码、class 0 person 过滤、坐标反算和 NMS。
 - 板端曾出现 `failed to load labels: /opt/luckfox-ai-security/models/security_labels.txt`，这是部署文件缺失或路径不一致问题，不是模型推理问题。
+- 板端曾出现 `Gather:/model.22/dfl/... unsupported indices dtype`，因此 DFL 已从 ONNX/RKNN 图中移除。
 
 ## 后处理注意事项
 
