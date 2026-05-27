@@ -247,6 +247,9 @@ bool Detector::init_rknn()
                   << output_attr.size << " bytes"
                   << " fmt=" << get_format_string(output_attr.fmt)
                   << " type=" << get_type_string(output_attr.type)
+                  << " qnt=" << get_qnt_type_string(output_attr.qnt_type)
+                  << " zp=" << output_attr.zp
+                  << " scale=" << output_attr.scale
                   << " dims=[";
         for (uint32_t i = 0; i < output_attr.n_dims; ++i) {
             if (i > 0) std::cout << ", ";
@@ -275,6 +278,24 @@ bool Detector::init_rknn()
             info.width = 1;
         }
         output_tensors_.push_back(info);
+
+        rknn_tensor_attr native_output_attr;
+        memset(&native_output_attr, 0, sizeof(native_output_attr));
+        native_output_attr.index = output_index;
+        ret = rknn_query(ctx, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &native_output_attr, sizeof(native_output_attr));
+        if (ret == 0) {
+            std::cout << "native output[" << output_index << "]: "
+                      << "fmt=" << get_format_string(native_output_attr.fmt)
+                      << " type=" << get_type_string(native_output_attr.type)
+                      << " size=" << native_output_attr.size
+                      << " stride_size=" << native_output_attr.size_with_stride
+                      << " dims=[";
+            for (uint32_t i = 0; i < native_output_attr.n_dims; ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << native_output_attr.dims[i];
+            }
+            std::cout << "]\n";
+        }
     }
 
     if (output_tensors_.size() == 1) {
@@ -576,6 +597,7 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
 
     const int strides[3] = {8, 16, 32};
     std::vector<Box> candidates;
+    int total_raw_candidates = 0;
 
     for (int scale_index = 0; scale_index < 3; ++scale_index) {
         const int box_index = scale_index * 2;
@@ -594,11 +616,19 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
         const int grid_h = box_info.height;
         const int grid_w = box_info.width;
         const int stride = strides[scale_index];
+        float max_person_logit = -1.0e30f;
+        float max_person_score = 0.0f;
+        int scale_candidates = 0;
 
         for (int y = 0; y < grid_h; ++y) {
             for (int x = 0; x < grid_w; ++x) {
-                const float score = sigmoid(raw_output_at(cls_output, cls_info, kCocoPersonClassId, y, x));
+                const float person_logit = raw_output_at(cls_output, cls_info, kCocoPersonClassId, y, x);
+                const float score = sigmoid(person_logit);
+                if (person_logit > max_person_logit) max_person_logit = person_logit;
+                if (score > max_person_score) max_person_score = score;
                 if (score < config_.score_threshold) continue;
+                ++scale_candidates;
+                ++total_raw_candidates;
 
                 float dist[4] = {0.f, 0.f, 0.f, 0.f};
                 for (int side = 0; side < 4; ++side) {
@@ -638,9 +668,17 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
                 candidates.push_back({x1, y1, x2, y2, score, kCocoPersonClassId});
             }
         }
+
+        std::cout << "raw head scale " << scale_index
+                  << " stride=" << stride
+                  << " person_logit_max=" << max_person_logit
+                  << " person_score_max=" << max_person_score
+                  << " candidates=" << scale_candidates << '\n';
     }
 
     auto kept = nms(candidates, config_.nms_threshold);
+    std::cout << "raw head candidates total=" << total_raw_candidates
+              << " after_nms=" << kept.size() << '\n';
     std::vector<Detection> result;
     for (const auto& box : kept) {
         Detection det;
