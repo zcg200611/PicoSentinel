@@ -329,7 +329,7 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     uint8_t* letterboxed = resize_letterbox(rgb_data, img_w, img_h,
                                              model_input_w_, model_input_h_, lb);
 
-    // RV1106 当前运行库不接受自动 UINT8 转换，直接传入模型需要的 INT8 张量。
+    // RV1106 当前运行库不接受 UINT8 自动转换，先手动量化成模型需要的 INT8 张量。
     int8_t* input_buf = quantize_input_int8(letterboxed, model_input_w_, model_input_h_);
     delete[] letterboxed;
 
@@ -340,7 +340,8 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     inputs[0].size = model_input_size_ > 0
         ? model_input_size_
         : static_cast<uint32_t>(model_input_w_ * model_input_h_ * 3);
-    inputs[0].pass_through = 1;
+    // rknn_inputs_set 在当前运行库上会拒绝直通模式，这里使用普通拷贝路径。
+    inputs[0].pass_through = 0;
     inputs[0].type = static_cast<rknn_tensor_type>(model_input_type_);
     inputs[0].fmt = static_cast<rknn_tensor_format>(model_input_format_);
 
