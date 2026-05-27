@@ -53,6 +53,9 @@ fi
 
 ssh $scp_opts "$TARGET" "chmod +x '$REMOTE_DIR/bin/security-terminal'"
 
+echo "Remote file check:"
+ssh $scp_opts "$TARGET" "ls -l '$REMOTE_DIR/bin/security-terminal' '$REMOTE_DIR/models/security_detect.rknn'; command -v sha256sum >/dev/null 2>&1 && sha256sum '$REMOTE_DIR/bin/security-terminal' '$REMOTE_DIR/models/security_detect.rknn' || true"
+
 echo "Deploy complete."
 echo "Manual test command on board:"
 echo "  LD_LIBRARY_PATH=$REMOTE_DIR/lib:\$LD_LIBRARY_PATH $REMOTE_DIR/bin/security-terminal $REMOTE_DIR/config/security-terminal.ini"
