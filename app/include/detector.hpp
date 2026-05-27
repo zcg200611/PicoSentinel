@@ -2,6 +2,8 @@
 
 #include "config.hpp"
 
+#include <rknn_api.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -59,6 +61,9 @@ struct OutputTensorInfo {
     int storage_height = 0;   // 物理高度
     int storage_width = 0;    // 物理宽度
     int storage_c2 = 0;       // C2 维度（通道块大小，通常为 16）
+
+    // 保存 query 返回的原始 rknn_tensor_attr（用于 set_io_mem，不对 pass_through 等字段做修改）
+    rknn_tensor_attr native_attr;
 };
 
 // ============================================================================
@@ -137,5 +142,9 @@ private:
     int model_output_channels_ = 0;      // 输出通道数（84 或 144）
     int model_output_n_pred_ = 0;        // 预测框数量（如 2100）
     std::vector<OutputTensorInfo> output_tensors_;  // 每个输出张量的完整描述
+
+    // 保存 query 返回的原始输入属性，set_io_mem 时直接复用
+    rknn_tensor_attr native_input_attr_;
+
     bool rknn_available_ = false;        // RKNN 推理是否可用
 };

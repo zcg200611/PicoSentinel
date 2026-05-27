@@ -50,6 +50,15 @@
 
 #include <rknn_api.h>
 
+// rknn_mem_sync 在 librknnmrt.so 中存在但头文件未声明（RV1106 特定 API）
+// RKNN_MEM_SYNC_TO_DEVICE = 0：同步 CPU cache → NPU（输入前调用）
+// RKNN_MEM_SYNC_FROM_DEVICE = 1：同步 NPU → CPU cache（输出后调用）
+#define RKNN_MEM_SYNC_TO_DEVICE   0
+#define RKNN_MEM_SYNC_FROM_DEVICE 1
+#ifdef __arm__
+extern "C" int rknn_mem_sync(rknn_context ctx, rknn_tensor_mem* mem, int direction);
+#endif
+
 // ---------------------------------------------------------------------------
 // 匿名命名空间：文件内部使用的辅助常量和工具函数
 // ---------------------------------------------------------------------------
@@ -135,48 +144,6 @@ FileFingerprint fingerprint_file(const std::string& path)
     return fp;
 }
 
-// ---- 调试辅助：打印输入图片和量化后张量的统计信息 ----
-//
-// 输出内容包括：
-//   - uint8 原图：最小值、最大值、均值
-//   - int8 量化后：最小值、最大值、均值
-//   - 图像中心像素的 RGB 值（用于检查颜色通道顺序是否正确）
-//
-// 调试价值：量化后均值应与 zp 接近，范围应在 -128~127 内。
-void print_input_stats(const uint8_t* image, const int8_t* quantized, int w, int h)
-{
-    const int total = w * h * 3;
-    int min_u8 = 255;
-    int max_u8 = 0;
-    int min_i8 = 127;
-    int max_i8 = -128;
-    long long sum_u8 = 0;
-    long long sum_i8 = 0;
-
-    for (int i = 0; i < total; ++i) {
-        const int u8_value = image[i];
-        const int i8_value = quantized[i];
-        min_u8 = std::min(min_u8, u8_value);
-        max_u8 = std::max(max_u8, u8_value);
-        min_i8 = std::min(min_i8, i8_value);
-        max_i8 = std::max(max_i8, i8_value);
-        sum_u8 += u8_value;
-        sum_i8 += i8_value;
-    }
-
-    const double inv_total = total > 0 ? 1.0 / static_cast<double>(total) : 0.0;
-    const int center = ((h / 2) * w + (w / 2)) * 3;  // 图像正中心的像素索引
-    std::cout << "input stats: u8[min=" << min_u8
-              << ", max=" << max_u8
-              << ", mean=" << sum_u8 * inv_total
-              << "] int8[min=" << min_i8
-              << ", max=" << max_i8
-              << ", mean=" << sum_i8 * inv_total
-              << "] center_rgb=("
-              << static_cast<int>(image[center + 0]) << ","
-              << static_cast<int>(image[center + 1]) << ","
-              << static_cast<int>(image[center + 2]) << ")\n";
-}
 
 // ---- 双线性插值：对单通道做缩放 ----
 //
@@ -413,20 +380,19 @@ bool Detector::init_rknn()
 
     // ---- 5. 查询 native（物理）输入属性 ----
     // 逻辑格式是 NHWC/NCHW，但 NPU 内部可能有不同排列。
-    // 这里以逻辑格式为准送数据，native 信息仅用于调试。
-    rknn_tensor_attr native_input_attr;
-    memset(&native_input_attr, 0, sizeof(native_input_attr));
-    native_input_attr.index = 0;
-    ret = rknn_query(ctx, RKNN_QUERY_NATIVE_INPUT_ATTR, &native_input_attr, sizeof(native_input_attr));
+    // 以物理格式为准保存原始 attr，set_io_mem 时直接复用。
+    memset(&native_input_attr_, 0, sizeof(native_input_attr_));
+    native_input_attr_.index = 0;
+    ret = rknn_query(ctx, RKNN_QUERY_NATIVE_INPUT_ATTR, &native_input_attr_, sizeof(native_input_attr_));
     if (ret == 0) {
-        std::cout << "native input: fmt=" << get_format_string(native_input_attr.fmt)
-                  << " type=" << get_type_string(native_input_attr.type)
-                  << " size=" << native_input_attr.size
-                  << " stride_size=" << native_input_attr.size_with_stride
+        std::cout << "native input: fmt=" << get_format_string(native_input_attr_.fmt)
+                  << " type=" << get_type_string(native_input_attr_.type)
+                  << " size=" << native_input_attr_.size
+                  << " stride_size=" << native_input_attr_.size_with_stride
                   << " dims=[";
-        for (uint32_t i = 0; i < native_input_attr.n_dims; ++i) {
+        for (uint32_t i = 0; i < native_input_attr_.n_dims; ++i) {
             if (i > 0) std::cout << ", ";
-            std::cout << native_input_attr.dims[i];
+            std::cout << native_input_attr_.dims[i];
         }
         std::cout << "]\n";
     }
@@ -514,6 +480,9 @@ bool Detector::init_rknn()
             }
             std::cout << "]\n";
 
+            // 保存原始 native attr（set_io_mem 时直接复用，仅修改 size_with_stride）
+            info.native_attr = native_output_attr;
+
             // 物理格式优先于逻辑格式（反量化必须按物理格式来）
             info.storage_format = native_output_attr.fmt;
             info.storage_type = native_output_attr.type;
@@ -534,7 +503,8 @@ bool Detector::init_rknn()
                 info.storage_format = output_attr.fmt;
             }
         } else {
-            // 如果没有 native 信息，物理格式 = 逻辑格式
+            // 如果没有 native 信息，物理格式 = 逻辑格式，用 output_attr 作为 fallback
+            info.native_attr = output_attr;
             info.storage_format = output_attr.fmt;
             info.storage_type = output_attr.type;
             info.storage_zero_point = output_attr.zp;
@@ -664,12 +634,11 @@ int8_t* Detector::quantize_input_int8(const uint8_t* hwc_data, int w, int h)
 // ============================================================================
 //
 // 本函数完成完整的推理流水线：
-//   预处理(letterbox+量化) → 设置输入内存 → rknn_run → 读取输出 → 反量化 → 后处理
+//   预处理(letterbox+量化) → rknn_set_io_mem → rknn_run → rknn_mem_sync → NC1HWC2反量化 → 后处理
 //
-// 为什么使用 rknn_set_io_mem 而不是 rknn_inputs_set？
-//   在 RV1106 上实测，rknn_inputs_set 方式返回错误 -5（输入格式问题）。
-//   使用 rknn_create_mem + rknn_set_io_mem 的零拷贝方式更可靠，也避免了
-//   额外的数据拷贝开销。
+// 使用 rknn_set_io_mem 零拷贝 API（RV1106 上唯一可行的路径）。
+// 关键：set_io_mem 的 attr 必须直接复用 rknn_query 返回的原生属性，不能手动重建。
+//   rknn_inputs_set / rknn_outputs_get 在 RV1106 上均不支持。
 //
 std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int img_w, int img_h)
 {
@@ -684,153 +653,92 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
 
     // ---- 2. uint8 → int8 量化 ----
     int8_t* input_buf = quantize_input_int8(letterboxed, model_input_w_, model_input_h_);
-    print_input_stats(letterboxed, input_buf, model_input_w_, model_input_h_);  // 调试输出
     delete[] letterboxed;
 
-    // ---- 3. 创建输入内存对象 ----
-    const uint32_t tensor_size = model_input_size_ > 0
-        ? model_input_size_
-        : static_cast<uint32_t>(model_input_w_ * model_input_h_ * 3);
-    const uint32_t alloc_size = model_input_size_with_stride_ > tensor_size
-        ? model_input_size_with_stride_
-        : tensor_size;
+    // ---- 3. 创建输入内存并注册到 NPU（零拷贝，使用 native attr） ----
+    const uint32_t input_size = static_cast<uint32_t>(model_input_w_ * model_input_h_ * 3);
+    const uint32_t input_alloc = model_input_size_with_stride_ > input_size
+        ? model_input_size_with_stride_ : input_size;
 
-    // rknn_create_mem 分配 NPU 可访问的共享内存（零拷贝方式）
-    rknn_tensor_mem* input_mem = rknn_create_mem(ctx, alloc_size);
+    rknn_tensor_mem* input_mem = rknn_create_mem(ctx, input_alloc);
     if (!input_mem || !input_mem->virt_addr) {
-        std::cerr << "rknn_create_mem failed for input size: " << alloc_size << '\n';
+        std::cerr << "rknn_create_mem failed for input\n";
         delete[] input_buf;
         return {};
     }
-
-    // 清零然后拷贝量化数据
     memset(input_mem->virt_addr, 0, input_mem->size);
-    memcpy(input_mem->virt_addr, input_buf, tensor_size);
+    memcpy(input_mem->virt_addr, input_buf, input_size);
     delete[] input_buf;
 
-    // ---- 4. 设置输入内存属性并注册到 NPU ----
-    rknn_tensor_attr input_mem_attr;
-    memset(&input_mem_attr, 0, sizeof(input_mem_attr));
-    input_mem_attr.index = 0;
-    input_mem_attr.n_dims = 4;
-    if (model_input_format_ == RKNN_TENSOR_NHWC) {
-        input_mem_attr.dims[0] = 1;
-        input_mem_attr.dims[1] = static_cast<uint32_t>(model_input_h_);
-        input_mem_attr.dims[2] = static_cast<uint32_t>(model_input_w_);
-        input_mem_attr.dims[3] = 3;
-    } else {
-        input_mem_attr.dims[0] = 1;
-        input_mem_attr.dims[1] = 3;
-        input_mem_attr.dims[2] = static_cast<uint32_t>(model_input_h_);
-        input_mem_attr.dims[3] = static_cast<uint32_t>(model_input_w_);
+    // 直接使用 query 返回的 native input 属性
+    rknn_tensor_attr input_io_attr = native_input_attr_;
+    if (input_io_attr.size_with_stride < input_io_attr.size) {
+        input_io_attr.size_with_stride = input_io_attr.size;
     }
-    input_mem_attr.n_elems = static_cast<uint32_t>(model_input_w_ * model_input_h_ * 3);
-    input_mem_attr.size = tensor_size;
-    input_mem_attr.size_with_stride = alloc_size;
-    input_mem_attr.fmt = static_cast<rknn_tensor_format>(model_input_format_);
-    input_mem_attr.type = static_cast<rknn_tensor_type>(model_input_type_);
-    input_mem_attr.qnt_type = RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
-    input_mem_attr.zp = model_input_zp_;
-    input_mem_attr.scale = model_input_scale_;
-    input_mem_attr.pass_through = 1;  // 先尝试 pass_through 模式（直通，不做额外转换）
 
-    // 设置输入：先尝试 pass_through=1，失败则回退到 pass_through=0
-    int ret = rknn_set_io_mem(ctx, input_mem, &input_mem_attr);
+    int ret = rknn_set_io_mem(ctx, input_mem, &input_io_attr);
     if (ret < 0) {
-        std::cerr << "rknn_set_io_mem input failed with pass_through=1: " << ret << '\n';
-        input_mem_attr.pass_through = 0;
-        ret = rknn_set_io_mem(ctx, input_mem, &input_mem_attr);
-    }
-    if (ret < 0) {
-        std::cerr << "rknn_set_io_mem input failed: " << ret << '\n';
+        std::cerr << "rknn_set_io_mem input (native attr) failed: " << ret << '\n';
         rknn_destroy_mem(ctx, input_mem);
         return {};
     }
 
-    // ---- 5. 为所有输出张量创建内存对象 ----
+    // ---- 4. 创建输出内存（直接复用 query 返回的 native 属性） ----
     std::vector<rknn_tensor_mem*> output_mems;
     output_mems.reserve(output_tensors_.size());
+
     for (size_t i = 0; i < output_tensors_.size(); ++i) {
         const OutputTensorInfo& info = output_tensors_[i];
-        const uint32_t output_tensor_size = info.storage_size > 0 ? info.storage_size : info.size;
-        const uint32_t output_size = info.storage_size_with_stride > output_tensor_size
-            ? info.storage_size_with_stride
-            : output_tensor_size;
+        const uint32_t buf_size = info.storage_size_with_stride > info.storage_size
+            ? info.storage_size_with_stride : info.storage_size;
 
-        rknn_tensor_mem* output_mem = rknn_create_mem(ctx, output_size);
-        if (!output_mem || !output_mem->virt_addr) {
-            std::cerr << "rknn_create_mem failed for output[" << i << "] size: " << output_size << '\n';
-            for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
+        rknn_tensor_mem* mem = rknn_create_mem(ctx, buf_size);
+        if (!mem || !mem->virt_addr) {
+            std::cerr << "rknn_create_mem failed for output[" << i << "]\n";
+            for (auto* m : output_mems) rknn_destroy_mem(ctx, m);
             rknn_destroy_mem(ctx, input_mem);
             return {};
         }
-        memset(output_mem->virt_addr, 0, output_mem->size);
+        memset(mem->virt_addr, 0, mem->size);
 
-        // 构造输出内存属性（使用物理存储格式，不是逻辑格式）
-        rknn_tensor_attr output_mem_attr;
-        memset(&output_mem_attr, 0, sizeof(output_mem_attr));
-        output_mem_attr.index = static_cast<uint32_t>(i);
-        if (info.storage_format == RKNN_TENSOR_NC1HWC2) {
-            // RV1106 特有 5 维格式
-            output_mem_attr.n_dims = 5;
-            output_mem_attr.dims[0] = 1;
-            output_mem_attr.dims[1] = static_cast<uint32_t>(info.storage_c1);
-            output_mem_attr.dims[2] = static_cast<uint32_t>(info.storage_height > 0 ? info.storage_height : info.height);
-            output_mem_attr.dims[3] = static_cast<uint32_t>(info.storage_width > 0 ? info.storage_width : info.width);
-            output_mem_attr.dims[4] = static_cast<uint32_t>(info.storage_c2);
-        } else if (info.storage_format == RKNN_TENSOR_NHWC) {
-            output_mem_attr.n_dims = 4;
-            output_mem_attr.dims[0] = 1;
-            output_mem_attr.dims[1] = static_cast<uint32_t>(info.height);
-            output_mem_attr.dims[2] = static_cast<uint32_t>(info.width);
-            output_mem_attr.dims[3] = static_cast<uint32_t>(info.channels);
-        } else {
-            // NCHW 或默认 4 维格式
-            output_mem_attr.n_dims = 4;
-            output_mem_attr.dims[0] = 1;
-            output_mem_attr.dims[1] = static_cast<uint32_t>(info.channels);
-            output_mem_attr.dims[2] = static_cast<uint32_t>(info.height);
-            output_mem_attr.dims[3] = static_cast<uint32_t>(info.width);
+        // 直接使用 query 返回的 native 属性，不修改任何字段
+        rknn_tensor_attr attr = info.native_attr;
+        if (attr.size_with_stride < attr.size) {
+            attr.size_with_stride = attr.size;
         }
-        output_mem_attr.n_elems = static_cast<uint32_t>(info.channels * info.height * info.width);
-        output_mem_attr.size = output_tensor_size;
-        output_mem_attr.size_with_stride = output_size;
-        output_mem_attr.fmt = static_cast<rknn_tensor_format>(info.storage_format);
-        output_mem_attr.type = static_cast<rknn_tensor_type>(info.storage_type);
-        output_mem_attr.qnt_type = RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
-        output_mem_attr.zp = info.storage_zero_point;
-        output_mem_attr.scale = info.storage_scale;
-        output_mem_attr.pass_through = 1;
 
-        ret = rknn_set_io_mem(ctx, output_mem, &output_mem_attr);
-        if (ret < 0) {
-            std::cerr << "rknn_set_io_mem output[" << i << "] failed with pass_through=1: " << ret << '\n';
-            output_mem_attr.pass_through = 0;
-            ret = rknn_set_io_mem(ctx, output_mem, &output_mem_attr);
-        }
+        ret = rknn_set_io_mem(ctx, mem, &attr);
         if (ret < 0) {
             std::cerr << "rknn_set_io_mem output[" << i << "] failed: " << ret << '\n';
-            rknn_destroy_mem(ctx, output_mem);
-            for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
+            rknn_destroy_mem(ctx, mem);
+            for (auto* m : output_mems) rknn_destroy_mem(ctx, m);
             rknn_destroy_mem(ctx, input_mem);
             return {};
         }
-
-        output_mems.push_back(output_mem);
+        output_mems.push_back(mem);
     }
 
-    // ---- 6. 执行 NPU 推理 ----
+    // ---- 5. 执行 NPU 推理 ----
+#ifdef __arm__
+    rknn_mem_sync(ctx, input_mem, RKNN_MEM_SYNC_TO_DEVICE);
+#endif
+
     ret = rknn_run(ctx, nullptr);
     if (ret < 0) {
         std::cerr << "rknn_run failed: " << ret << '\n';
-        for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
+        for (auto* m : output_mems) rknn_destroy_mem(ctx, m);
         rknn_destroy_mem(ctx, input_mem);
         return {};
     }
 
-    // ---- 7. 反量化：把 NPU 输出的 INT8 数据转为 C++ 可以处理的 float ----
-    // 反量化公式：float_value = (int8_value - zero_point) * scale
-    // 对于 NC1HWC2 格式，需要按 C1-H-W-C2 的顺序重新排列到 NCHW
+#ifdef __arm__
+    for (size_t i = 0; i < output_mems.size(); ++i) {
+        rknn_mem_sync(ctx, output_mems[i], RKNN_MEM_SYNC_FROM_DEVICE);
+    }
+#endif
+
+    // ---- 6. 反量化：NC1HWC2 INT8 → NCHW float ----
+    // NPU 输出的原始数据在 NC1HWC2 格式中，需要逐元素转换到 NCHW。
     std::vector<Detection> results;
     std::vector<std::vector<float>> dequant_outputs;
     dequant_outputs.reserve(output_mems.size());
@@ -838,51 +746,48 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
     for (size_t i = 0; i < output_mems.size(); ++i) {
         const OutputTensorInfo& info = output_tensors_[i];
         const size_t elem_count = static_cast<size_t>(info.channels) * info.height * info.width;
-        std::vector<float> values(elem_count);
+        std::vector<float> values(elem_count, 0.0f);
 
-        if (info.storage_type == RKNN_TENSOR_INT8) {
-            const auto* src = static_cast<const int8_t*>(output_mems[i]->virt_addr);
-            if (info.storage_format == RKNN_TENSOR_NC1HWC2) {
-                // NC1HWC2 → NCHW 重新排列 + 反量化
-                // 遍历逻辑通道 c (0..143)，计算它在 C1HWC2 中的物理位置
-                const int storage_h = info.storage_height > 0 ? info.storage_height : info.height;
-                const int storage_w = info.storage_width > 0 ? info.storage_width : info.width;
-                const int storage_c2 = info.storage_c2 > 0 ? info.storage_c2 : 16;
-                for (int c = 0; c < info.channels; ++c) {
-                    const int c1 = c / storage_c2;  // 通道属于第几个 C1 块
-                    const int c2 = c % storage_c2;  // 通道在 C2 块内的偏移
-                    for (int y = 0; y < info.height; ++y) {
-                        for (int x = 0; x < info.width; ++x) {
-                            // 物理地址：((C1 * H + y) * W + x) * C2 + c2
-                            const size_t src_index = (((static_cast<size_t>(c1) * storage_h + y) * storage_w + x) * storage_c2 + c2);
-                            // 逻辑地址：(c * H + y) * W + x（NCHW 排列）
-                            const size_t dst_index = (static_cast<size_t>(c) * info.height + y) * info.width + x;
-                            values[dst_index] = (static_cast<int>(src[src_index]) - info.storage_zero_point) * info.storage_scale;
-                        }
+        const auto* src = static_cast<const int8_t*>(output_mems[i]->virt_addr);
+
+        if (info.storage_format == RKNN_TENSOR_NC1HWC2 && info.storage_c2 > 0) {
+            // NC1HWC2 → NCHW 转换 + 反量化
+            const int c1 = info.storage_c1;       // 通道块数（如 80ch → c1=5, c2=16）
+            const int h  = info.storage_height;
+            const int w  = info.storage_width;
+            const int c2 = info.storage_c2;       // 每个块内的通道数
+            const int total_c = c1 * c2;           // 总通道数 = info.channels
+
+            for (int c = 0; c < total_c; ++c) {
+                const int c1_idx = c / c2;        // C1 索引（0~4）
+                const int c2_idx = c % c2;        // C2 索引（0~15）
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        // NC1HWC2 源偏移: [c1][y][x][c2]
+                        const size_t src_idx = (static_cast<size_t>(c1_idx) * h * w * c2)
+                                             + (static_cast<size_t>(y) * w * c2)
+                                             + (static_cast<size_t>(x) * c2)
+                                             + c2_idx;
+                        // NCHW 目标偏移: [c][y][x]
+                        const size_t dst_idx = (static_cast<size_t>(c) * h + y) * w + x;
+                        values[dst_idx] = (static_cast<int>(src[src_idx]) - info.zero_point) * info.scale;
                     }
                 }
-            } else {
-                // 简单排列（NCHW 或 NHWC）：逐元素反量化
-                for (size_t j = 0; j < elem_count; ++j) {
-                    values[j] = (static_cast<int>(src[j]) - info.storage_zero_point) * info.storage_scale;
-                }
-            }
-        } else if (info.storage_type == RKNN_TENSOR_UINT8) {
-            const auto* src = static_cast<const uint8_t*>(output_mems[i]->virt_addr);
-            for (size_t j = 0; j < elem_count; ++j) {
-                values[j] = (static_cast<int>(src[j]) - info.storage_zero_point) * info.storage_scale;
             }
         } else {
-            // FLOAT 输出：直接拷贝
-            const auto* src = static_cast<const float*>(output_mems[i]->virt_addr);
-            memcpy(values.data(), src, elem_count * sizeof(float));
+            // 非 NC1HWC2：按逻辑格式直接反量化
+            for (size_t j = 0; j < elem_count; ++j) {
+                values[j] = (static_cast<int>(src[j]) - info.zero_point) * info.scale;
+            }
         }
         dequant_outputs.push_back(std::move(values));
     }
 
-    // ---- 8. 根据输出数量选择后处理路径 ----
+    // 释放输出内存
+    for (auto* m : output_mems) rknn_destroy_mem(ctx, m);
+
+    // ---- 7. 根据输出数量选择后处理路径 ----
     if (dequant_outputs.size() == 6) {
-        // 6 个原始头输出：DFL 在 C++ 端计算
         std::vector<const float*> output_ptrs;
         output_ptrs.reserve(dequant_outputs.size());
         for (const auto& output : dequant_outputs) {
@@ -890,14 +795,11 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
         }
         results = postprocess_raw_heads(output_ptrs, img_w, img_h, lb);
     } else if (dequant_outputs.size() == 1) {
-        // 1 个融合输出：DFL 已在 ONNX 中完成
         results = postprocess(dequant_outputs[0].data(), img_w, img_h, lb);
     } else {
         std::cerr << "unsupported output count: " << dequant_outputs.size() << '\n';
     }
 
-    // ---- 9. 释放内存 ----
-    for (auto* mem : output_mems) rknn_destroy_mem(ctx, mem);
     rknn_destroy_mem(ctx, input_mem);
     return results;
 #else
@@ -968,7 +870,6 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
     // YOLOv8 三个检测尺度对应的下采样倍率
     const int strides[3] = {8, 16, 32};
     std::vector<Box> candidates;
-    int total_raw_candidates = 0;
 
     // ---- 遍历三个尺度 ----
     for (int scale_index = 0; scale_index < 3; ++scale_index) {
@@ -981,56 +882,24 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
 
         if (!box_output || !cls_output) continue;
 
-        // 检查通道数是否符合预期
-        // box: reg_max*4 = 16*4 = 64 通道
-        // cls: 至少要有 person(class 0)
         if (box_info.channels != kYolov8RegMax * 4 || cls_info.channels <= kCocoPersonClassId) {
             std::cerr << "unexpected raw head shape at scale " << scale_index << '\n';
             continue;
         }
 
-        const int grid_h = box_info.height;              // 网格高度（如 40）
-        const int grid_w = box_info.width;               // 网格宽度（如 40）
-        const int stride = strides[scale_index];          // 下采样倍率（如 8）
-
-        // 调试统计：记录各尺度的最大分数
-        float max_person_logit = -1.0e30f;
-        float max_person_score = 0.0f;
-        float max_any_logit = -1.0e30f;
-        float max_any_score = 0.0f;
-        int max_any_class = -1;
-        int max_any_x = -1;
-        int max_any_y = -1;
-        int scale_candidates = 0;
+        const int grid_h = box_info.height;
+        const int grid_w = box_info.width;
+        const int stride = strides[scale_index];
 
         // ---- 遍历该尺度的每个网格位置 ----
         for (int y = 0; y < grid_h; ++y) {
             for (int x = 0; x < grid_w; ++x) {
 
-                // 找所有类别中分数最高的（调试用）
-                for (int class_id = 0; class_id < cls_info.channels; ++class_id) {
-                    const float class_logit = raw_output_at(cls_output, cls_info, class_id, y, x);
-                    if (class_logit > max_any_logit) {
-                        max_any_logit = class_logit;
-                        max_any_score = sigmoid(class_logit);
-                        max_any_class = class_id;
-                        max_any_x = x;
-                        max_any_y = y;
-                    }
-                }
-
                 // 只检测 person（class 0）
                 const float person_logit = raw_output_at(cls_output, cls_info, kCocoPersonClassId, y, x);
                 const float score = sigmoid(person_logit);
 
-                // 更新 person 特定统计
-                if (person_logit > max_person_logit) max_person_logit = person_logit;
-                if (score > max_person_score) max_person_score = score;
-
-                // 置信度低于阈值，跳过
                 if (score < config_.score_threshold) continue;
-                ++scale_candidates;
-                ++total_raw_candidates;
 
                 // ---- DFL 解码：把 64 个框特征变成 4 个边界距离 ----
                 //   64 通道 = 4 边 × 16 bin，每边独立做 softmax + 加权和
@@ -1093,22 +962,10 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
             }
         }
 
-        // 打印该尺度的调试信息
-        std::cout << "raw head scale " << scale_index
-                  << " stride=" << stride
-                  << " person_logit_max=" << max_person_logit
-                  << " person_score_max=" << max_person_score
-                  << " any_class=" << max_any_class
-                  << " any_logit_max=" << max_any_logit
-                  << " any_score_max=" << max_any_score
-                  << " any_xy=(" << max_any_x << "," << max_any_y << ")"
-                  << " candidates=" << scale_candidates << '\n';
     }
 
     // ---- NMS：合并所有尺度的候选框，去除重叠框 ----
     auto kept = nms(candidates, config_.nms_threshold);
-    std::cout << "raw head candidates total=" << total_raw_candidates
-              << " after_nms=" << kept.size() << '\n';
 
     std::vector<Detection> result;
     for (const auto& box : kept) {

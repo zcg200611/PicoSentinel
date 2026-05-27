@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(xxd)",
+      "Bash(bash scripts/host/build_host.sh)",
+      "Bash(ping -c 2 -W 2 172.32.0.93)",
+      "Bash(ip addr *)",
+      "Bash(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -o PasswordAuthentication=yes -o PreferredAuthentications=password root@172.32.0.93 \"echo ok\")",
+      "Bash(sudo apt-get install -y sshpass)",
+      "Bash(dpkg -l sshpass)",
+      "Bash(apt-cache show *)",
+      "Bash(expect -v)"
+    ]
+  }
+}

@@ -52,6 +52,12 @@ int SecurityTerminalApp::run_image_mode()
 
     AlarmManager alarm(config_.alarm);
     const auto detections = detector.detect_image(frame.source);
+    std::cout << "detections: " << detections.size() << " objects\n";
+    for (const auto& det : detections) {
+        std::cout << "  " << det.label << " score=" << det.score
+                  << " box=(" << det.x << "," << det.y
+                  << " " << det.width << "x" << det.height << ")\n";
+    }
     alarm.handle_event(frame.source, detections);
 
     source.close();
