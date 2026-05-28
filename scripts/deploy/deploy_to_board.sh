@@ -12,6 +12,10 @@ MODEL="models/rknn/security_detect.rknn"
 LABELS="models/labels/security_labels.txt"
 TEST_IMAGE="test_images/raw/test.jpg"
 RKNN_LIB="third_party/rknn/lib/librknnmrt.so"
+JPEG_LIB="${JPEG_LIB:-/home/e1525/luckfox-pico/project/app/component/third_libs/lib/arm-rockchip830-linux-uclibcgnueabihf/libjpeg.so.9}"
+ROCKIT_LIB="third_party/rockit/lib/librockit.so"
+RGA_LIB="third_party/rockit/lib/librga.so"
+MPP_LIB="third_party/mpp/lib/librockchip_mpp.so"
 
 for required in "$BIN" "$CONFIG" "$MODEL" "$LABELS"; do
     if [ ! -f "$required" ]; then
@@ -49,6 +53,23 @@ fi
 
 if [ -f "$RKNN_LIB" ]; then
     scp $scp_opts "$RKNN_LIB" "$TARGET:$REMOTE_DIR/lib/librknnmrt.so"
+fi
+
+if [ -f "$JPEG_LIB" ]; then
+    scp $scp_opts "$JPEG_LIB" "$TARGET:$REMOTE_DIR/lib/libjpeg.so.9"
+fi
+
+if [ -f "$ROCKIT_LIB" ]; then
+    scp $scp_opts "$ROCKIT_LIB" "$TARGET:$REMOTE_DIR/lib/librockit.so"
+fi
+
+if [ -f "$RGA_LIB" ]; then
+    scp $scp_opts "$RGA_LIB" "$TARGET:$REMOTE_DIR/lib/librga.so"
+fi
+
+if [ -f "$MPP_LIB" ]; then
+    scp $scp_opts "$MPP_LIB" "$TARGET:$REMOTE_DIR/lib/librockchip_mpp.so"
+    ssh $scp_opts "$TARGET" "ln -sf '$REMOTE_DIR/lib/librockchip_mpp.so' '$REMOTE_DIR/lib/librockchip_mpp.so.1'"
 fi
 
 ssh $scp_opts "$TARGET" "chmod +x '$REMOTE_DIR/bin/security-terminal'"

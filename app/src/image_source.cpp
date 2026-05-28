@@ -7,6 +7,7 @@
 #include <iostream>
 #include <fcntl.h>
 #include <linux/videodev2.h>
+#include <sys/select.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -182,6 +183,7 @@ bool ImageSource::open()
         }
 
         opened_ = true;
+        frames_read_ = 0;
         return true;
     }
 
@@ -206,6 +208,27 @@ bool ImageSource::read(ImageFrame& frame)
     }
 
     if (config_.mode == "camera") {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(video_fd_, &fds);
+
+        timeval timeout;
+        timeout.tv_sec = 2;
+        timeout.tv_usec = 0;
+
+        const int ready = select(video_fd_ + 1, &fds, nullptr, nullptr, &timeout);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                return false;
+            }
+            std::cerr << "camera select failed: " << std::strerror(errno) << '\n';
+            return false;
+        }
+        if (ready == 0) {
+            std::cerr << "camera frame wait timed out\n";
+            return false;
+        }
+
         v4l2_buffer buf;
         v4l2_plane planes[VIDEO_MAX_PLANES];
         std::memset(&buf, 0, sizeof(buf));
@@ -228,12 +251,26 @@ bool ImageSource::read(ImageFrame& frame)
         frame.source = config_.camera_device;
         frame.width = camera_width_;
         frame.height = camera_height_;
-        nv12_to_rgb(static_cast<const uint8_t*>(camera_buffers_[buf.index].start),
-                    camera_width_, camera_height_, camera_stride_, camera_stride_, frame.rgb);
+        frame.stride = camera_stride_;
+        frame.sequence = buf.sequence;
+        frame.bytes_used = planes[0].bytesused;
 
-        std::cout << "camera frame: " << camera_width_ << "x" << camera_height_
-                  << " bytesused=" << planes[0].bytesused
-                  << " seq=" << buf.sequence << '\n';
+        // 保留 NV12 原始数据（推流编码用）
+        const size_t nv12_len = camera_stride_ * camera_height_ * 3 / 2;
+        frame.nv12.resize(nv12_len);
+        const uint8_t* nv12_src = static_cast<const uint8_t*>(camera_buffers_[buf.index].start);
+        std::memcpy(frame.nv12.data(), nv12_src, nv12_len);
+        frame.nv12_size = nv12_len;
+
+        // NV12 → RGB（推理用）
+        nv12_to_rgb(nv12_src, camera_width_, camera_height_, camera_stride_, camera_stride_, frame.rgb);
+
+        if (frames_read_ == 0) {
+            std::cout << "camera frame: " << camera_width_ << "x" << camera_height_
+                      << " bytesused=" << planes[0].bytesused
+                      << " seq=" << buf.sequence << '\n';
+        }
+        ++frames_read_;
 
         if (xioctl(video_fd_, VIDIOC_QBUF, &buf) < 0) {
             std::cerr << "VIDIOC_QBUF failed after read: " << std::strerror(errno) << '\n';
@@ -266,4 +303,34 @@ void ImageSource::close()
         }
     }
     opened_ = false;
+}
+
+// ============================================================================
+// NV12 帧上画矩形框
+// ============================================================================
+// NV12 格式：Y 平面在前 (w×h)，UV 交错平面在后 (w/2 × h/2)
+// 这里只操作 Y 平面来控制亮度（简单高效，适合画框线）
+void draw_rect_nv12(uint8_t* nv12, int nv12_w, int nv12_h,
+                    int x, int y, int w, int h, uint8_t color_y, int thickness)
+{
+    // 裁剪到帧内
+    const int x1 = std::max(0, x);
+    const int y1 = std::max(0, y);
+    const int x2 = std::min(nv12_w - 1, x + w - 1);
+    const int y2 = std::min(nv12_h - 1, y + h - 1);
+
+    // Y 平面：画水平线（上下边）
+    for (int t = 0; t < thickness; ++t) {
+        const int row_top = std::min(y1 + t, y2);
+        const int row_bot = std::max(y2 - t, y1);
+        for (int px = x1; px <= x2; ++px) {
+            nv12[row_top * nv12_w + px] = color_y;
+            nv12[row_bot * nv12_w + px] = color_y;
+        }
+        // 画竖直线（左右边）
+        for (int py = y1; py <= y2; ++py) {
+            nv12[py * nv12_w + std::min(x1 + t, x2)] = color_y;
+            nv12[py * nv12_w + std::max(x2 - t, x1)] = color_y;
+        }
+    }
 }

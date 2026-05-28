@@ -3,6 +3,7 @@
 #include "config.hpp"
 
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -10,10 +11,23 @@ struct ImageFrame {
     std::string source;
     int width = 0;
     int height = 0;
+    int stride = 0;
+    uint32_t sequence = 0;
+    size_t bytes_used = 0;
     std::vector<uint8_t> rgb;
+    // NV12 原始数据（用于推流编码，避免 RGB→NV12 二次转换开销）
+    std::vector<uint8_t> nv12;
+    size_t nv12_size = 0;
 
     bool has_rgb() const { return !rgb.empty() && width > 0 && height > 0; }
+    bool has_nv12() const { return !nv12.empty() && width > 0 && height > 0; }
 };
+
+// NV12 帧上画矩形框（直接操作 Y 平面）
+// xywh: 目标框在原图中的像素坐标
+// color_y: Y 值（亮度，0=黑 255=白），框线颜色
+void draw_rect_nv12(uint8_t* nv12, int nv12_w, int nv12_h,
+                    int x, int y, int w, int h, uint8_t color_y, int thickness);
 
 class ImageSource {
 public:
@@ -36,5 +50,6 @@ private:
     int camera_width_ = 0;
     int camera_height_ = 0;
     int camera_stride_ = 0;
+    size_t frames_read_ = 0;
     std::vector<MappedBuffer> camera_buffers_;
 };

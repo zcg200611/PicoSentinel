@@ -3,11 +3,25 @@
 #include "alarm.hpp"
 #include "detector.hpp"
 #include "image_source.hpp"
+#include "streamer.hpp"
 
 #include <chrono>
+#include <csignal>
+#include <iomanip>
 #include <iostream>
 #include <thread>
 #include <utility>
+
+namespace {
+
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+void request_stop(int)
+{
+    g_stop_requested = 1;
+}
+
+} // namespace
 
 SecurityTerminalApp::SecurityTerminalApp(AppConfig config)
     : config_(std::move(config))
@@ -67,6 +81,11 @@ int SecurityTerminalApp::run_image_mode()
 int SecurityTerminalApp::run_camera_mode()
 {
     std::cout << "camera max frames: " << config_.runtime.camera_max_frames << '\n';
+    std::cout << "frame interval ms: " << config_.runtime.frame_interval_ms << '\n';
+
+    g_stop_requested = 0;
+    std::signal(SIGINT, request_stop);
+    std::signal(SIGTERM, request_stop);
 
     Detector detector(config_.model);
     if (!detector.initialize()) {
@@ -79,33 +98,94 @@ int SecurityTerminalApp::run_camera_mode()
         return 1;
     }
 
+    // 启动 RTSP 推流（如果配置启用）
+    Streamer streamer(config_.stream);
+    if (config_.stream.enabled) {
+        // 推流分辨率与摄像头采集分辨率一致
+        if (!streamer.start()) {
+            std::cerr << "streamer failed to start, continuing without stream\n";
+        }
+    }
+
     AlarmManager alarm(config_.alarm);
     const int max_frames = config_.runtime.camera_max_frames;
-    for (int frame_index = 0; max_frames <= 0 || frame_index < max_frames; ++frame_index) {
+    const int status_interval = config_.runtime.status_interval_frames > 0
+        ? config_.runtime.status_interval_frames
+        : 10;
+
+    int processed_frames = 0;
+    int alarm_frames = 0;
+    const auto loop_start = std::chrono::steady_clock::now();
+
+    for (int frame_index = 0;
+         !g_stop_requested && (max_frames <= 0 || frame_index < max_frames);
+         ++frame_index) {
+        const auto frame_start = std::chrono::steady_clock::now();
+
         ImageFrame frame;
         if (!source.read(frame)) {
             std::cout << "no camera frame available" << '\n';
             break;
         }
 
+        const auto infer_start = std::chrono::steady_clock::now();
         const auto detections = frame.has_rgb()
             ? detector.detect_rgb(frame.rgb.data(), frame.width, frame.height)
             : detector.detect_image(frame.source);
+        const auto infer_end = std::chrono::steady_clock::now();
 
-        std::cout << "frame " << frame_index << ": detections="
-                  << detections.size() << '\n';
-        for (const auto& det : detections) {
-            std::cout << "  " << det.label << " score=" << det.score
-                      << " box=(" << det.x << "," << det.y
-                      << " " << det.width << "x" << det.height << ")\n";
+        ++processed_frames;
+        if (!detections.empty()) {
+            ++alarm_frames;
+            std::cout << "frame " << frame_index << ": detections="
+                      << detections.size() << " seq=" << frame.sequence << '\n';
+            for (const auto& det : detections) {
+                std::cout << "  " << det.label << " score=" << det.score
+                          << " box=(" << det.x << "," << det.y
+                          << " " << det.width << "x" << det.height << ")\n";
+            }
+            alarm.handle_event(frame.source, detections);
+
+            // 在 NV12 帧上画检测框，推送 MJPEG 流
+            if (streamer.is_running() && frame.has_nv12()) {
+                for (const auto& det : detections) {
+                    draw_rect_nv12(frame.nv12.data(), frame.width, frame.height,
+                                   det.x, det.y, det.width, det.height, 255, 2);
+                }
+                streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
+            }
+        } else if (streamer.is_running() && frame.has_nv12()) {
+            // 无检测结果时也推送原始帧
+            streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
         }
-        alarm.handle_event(frame.source, detections);
+
+        if (processed_frames == 1 || processed_frames % status_interval == 0 || !detections.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed_s = std::chrono::duration<double>(now - loop_start).count();
+            const double fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
+            const double infer_ms = std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
+            const double frame_ms = std::chrono::duration<double, std::milli>(now - frame_start).count();
+            std::cout << std::fixed << std::setprecision(2)
+                      << "status: frames=" << processed_frames
+                      << " alarms=" << alarm_frames
+                      << " fps=" << fps
+                      << " infer_ms=" << infer_ms
+                      << " frame_ms=" << frame_ms
+                      << '\n';
+        }
 
         if (config_.runtime.frame_interval_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(config_.runtime.frame_interval_ms));
         }
     }
 
+    streamer.stop();
     source.close();
-    return 0;
+
+    if (g_stop_requested) {
+        std::cout << "camera loop stopped by signal\n";
+    }
+    std::cout << "camera loop finished: frames=" << processed_frames
+              << " alarms=" << alarm_frames << '\n';
+    return processed_frames > 0 || g_stop_requested ? 0 : 1;
 }

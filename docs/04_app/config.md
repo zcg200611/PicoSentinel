@@ -16,9 +16,10 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `mode` | `image` 或 `camera` |
+| `mode` | `image` 或 `camera`，板端实时检测默认使用 `camera` |
 | `image_path` | 单张图片测试路径 |
-| `camera_device` | 摄像头设备节点，常见为 `/dev/video0` |
+| `camera_device` | 摄像头设备节点，Luckfox RV1106 当前使用 ISP NV12 节点 `/dev/video14` |
+| `camera_width` / `camera_height` | 摄像头采集尺寸，当前 `/dev/video14` 使用 `576x324` |
 
 ## alarm
 
@@ -34,5 +35,6 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `camera_max_frames` | 摄像头最多处理帧数，`0` 表示后续真实循环中不限帧 |
+| `camera_max_frames` | 摄像头最多处理帧数，`0` 表示不限帧，使用 Ctrl-C 或服务停止退出 |
 | `frame_interval_ms` | 每帧间隔，降低 CPU/NPU 和内存压力 |
+| `status_interval_frames` | 每隔多少帧输出一次实时处理状态 |

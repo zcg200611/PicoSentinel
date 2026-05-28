@@ -45,9 +45,22 @@ struct LogConfig {
     int max_file_mb = 5;
 };
 
+struct StreamConfig {
+    bool enabled = false;
+    std::string backend = "http";
+    int port = 8080;
+    std::string path = "/live/0";
+    int quality = 60;
+    int fps = 5;
+    int bitrate_kbps = 1024;
+    int gop = 10;
+    int venc_channel = 7;
+};
+
 struct RuntimeConfig {
     int camera_max_frames = 0;
     int frame_interval_ms = 200;
+    int status_interval_frames = 10;
 };
 
 struct AppConfig {
@@ -56,6 +69,7 @@ struct AppConfig {
     AlarmConfig alarm;
     LogConfig log;
     RuntimeConfig runtime;
+    StreamConfig stream;
 };
 
 AppConfig load_config(const std::string& path);

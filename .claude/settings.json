@@ -9,7 +9,32 @@
       "Bash(sudo apt-get install -y sshpass)",
       "Bash(dpkg -l sshpass)",
       "Bash(apt-cache show *)",
-      "Bash(expect -v)"
+      "Bash(expect -v)",
+      "Bash(cp ~/luckfox-pico/media/rockit/rockit/mpi/sdk/include/rk_errno.h ~/luckfox-ai-security/third_party/rockit/include/rockit/mpi/)",
+      "Bash(cp ~/luckfox-pico/media/rockit/rockit/mpi/sdk/include/rk_type.h ~/luckfox-ai-security/third_party/rockit/include/rockit/mpi/)",
+      "Bash(find ~/luckfox-pico/media -name \"rk_mpi_venc.h\" 2>/dev/null | head -5 *)",
+      "Bash(readelf -d ~/luckfox-ai-security/third_party/rockit/lib/librockit_full.so)",
+      "Bash(readelf -d ~/luckfox-pico/media/rockit/rockit/lib/lib32/librockit.so)",
+      "Bash(cp ~/luckfox-pico/media/rockit/rockit/lib/lib32/librockit.so ~/luckfox-ai-security/third_party/rockit/lib/)",
+      "Bash(cp ~/luckfox-pico/media/rga/release_rga_rv1106_arm-rockchip830-linux-uclibcgnueabihf/lib/librga.so ~/luckfox-ai-security/third_party/rockit/lib/)",
+      "Bash(nm -D ~/luckfox-ai-security/third_party/rockit/lib/librockit.so)",
+      "Bash(curl -sL -o /home/e1525/luckfox-ai-security/third_party/stb/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h)",
+      "Bash(curl -sL --connect-timeout 10 -o /home/e1525/luckfox-ai-security/third_party/stb/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h)",
+      "Bash(wget -q -O /home/e1525/luckfox-ai-security/third_party/stb/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h)",
+      "Bash(expect -c ' *)",
+      "Bash(curl -s --max-time 5 -o /tmp/mjpeg_test_output.bin http://172.32.0.93:8080/)",
+      "Bash(echo \"exit=$?\")",
+      "Read(//tmp/**)",
+      "Bash(xxd /tmp/mjpeg_test_output.bin)",
+      "Bash(python3 -c ' *)",
+      "Bash(timeout 8 vlc --play-and-exit --no-audio --intf dummy http://172.32.0.93:8080/ vlc://quit)",
+      "Bash(ffprobe -v quiet -show_streams /tmp/frame_v2.jpg)",
+      "Bash(timeout 10 /snap/bin/vlc --no-audio --play-and-exit --intf dummy http://172.32.0.93:8080/ vlc://quit)",
+      "Bash(python3)",
+      "Bash(curl -s --max-time 4 -o /tmp/mjpeg_v4.bin http://172.32.0.93:8080/)"
+    ],
+    "additionalDirectories": [
+      "/home/e1525/luckfox-pico/media/rockit/rockit/mpi/sdk/include"
     ]
   }
 }

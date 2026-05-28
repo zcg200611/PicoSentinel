@@ -69,6 +69,17 @@ void apply_value(AppConfig& config, const std::string& section, const std::strin
     } else if (section == "runtime") {
         if (key == "camera_max_frames") config.runtime.camera_max_frames = std::stoi(value);
         else if (key == "frame_interval_ms") config.runtime.frame_interval_ms = std::stoi(value);
+        else if (key == "status_interval_frames") config.runtime.status_interval_frames = std::stoi(value);
+    } else if (section == "stream") {
+        if (key == "enabled") config.stream.enabled = parse_bool(value);
+        else if (key == "backend") config.stream.backend = value;
+        else if (key == "port") config.stream.port = std::stoi(value);
+        else if (key == "path") config.stream.path = value;
+        else if (key == "quality") config.stream.quality = std::stoi(value);
+        else if (key == "fps") config.stream.fps = std::stoi(value);
+        else if (key == "bitrate_kbps") config.stream.bitrate_kbps = std::stoi(value);
+        else if (key == "gop") config.stream.gop = std::stoi(value);
+        else if (key == "venc_channel") config.stream.venc_channel = std::stoi(value);
     }
 }
 
