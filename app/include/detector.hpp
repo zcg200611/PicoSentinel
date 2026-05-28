@@ -85,6 +85,7 @@ public:
 
     // 对一张图片执行检测，返回所有检测到的目标列表
     std::vector<Detection> detect_image(const std::string& image_path);
+    std::vector<Detection> detect_rgb(const uint8_t* rgb_data, int img_w, int img_h);
 
 private:
     // ---- 初始化 ----

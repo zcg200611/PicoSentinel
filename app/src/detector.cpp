@@ -1176,7 +1176,22 @@ std::vector<Detection> Detector::detect_image(const std::string& image_path)
     }
     std::cout << "loaded " << w << "x" << h << " RGB\n";
 
-    std::vector<Detection> results = run_rknn_on_rgb(data, w, h);
+    std::vector<Detection> results = detect_rgb(data, w, h);
     stbi_image_free(data);
     return results;
+}
+
+std::vector<Detection> Detector::detect_rgb(const uint8_t* rgb_data, int img_w, int img_h)
+{
+    if (!rknn_available_) {
+        std::cout << "RKNN inference is not connected yet\n";
+        return {};
+    }
+
+    if (!rgb_data || img_w <= 0 || img_h <= 0) {
+        std::cerr << "invalid RGB frame\n";
+        return {};
+    }
+
+    return run_rknn_on_rgb(rgb_data, img_w, img_h);
 }

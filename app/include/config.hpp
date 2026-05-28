@@ -15,6 +15,9 @@ struct InputConfig {
     std::string mode = "image";
     std::string image_path;
     std::string camera_device = "/dev/video0";
+    int camera_width = 320;
+    int camera_height = 320;
+    int camera_channel = 0;
 };
 
 struct AlarmConfig {
