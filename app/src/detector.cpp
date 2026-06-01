@@ -92,6 +92,33 @@ float sigmoid(float value)
     return 1.0f / (1.0f + std::exp(-value));
 }
 
+bool is_implausible_person_box(float x1, float y1, float x2, float y2,
+                               int image_w, int image_h)
+{
+    if (image_w <= 0 || image_h <= 0) {
+        return false;
+    }
+
+    const float box_w = std::max(0.0f, x2 - x1);
+    const float box_h = std::max(0.0f, y2 - y1);
+    const float width_ratio = box_w / static_cast<float>(image_w);
+    const float height_ratio = box_h / static_cast<float>(image_h);
+    const float area_ratio = (box_w * box_h) /
+        (static_cast<float>(image_w) * static_cast<float>(image_h));
+    const bool touches_edges =
+        y1 <= 2.0f || x1 <= 2.0f ||
+        x2 >= static_cast<float>(image_w) - 3.0f ||
+        y2 >= static_cast<float>(image_h) - 3.0f;
+
+    if (width_ratio > 0.80f && height_ratio > 0.95f && area_ratio > 0.70f) {
+        return true;
+    }
+    if (area_ratio > 0.85f && (width_ratio > 0.90f || height_ratio > 0.90f)) {
+        return true;
+    }
+    return touches_edges && area_ratio > 0.78f && height_ratio > 0.92f;
+}
+
 // ---- 量化：把 uint8 像素值 (0~255) 转为 int8 (-128~127) ----
 //
 // 为什么需要量化？
@@ -957,6 +984,9 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
 
                 // 丢弃无效框（面积为零或负数）
                 if (x2 <= x1 || y2 <= y1) continue;
+                if (is_implausible_person_box(x1, y1, x2, y2, orig_w, orig_h)) {
+                    continue;
+                }
 
                 candidates.push_back({x1, y1, x2, y2, score, kCocoPersonClassId});
             }
@@ -1055,6 +1085,9 @@ std::vector<Detection> Detector::postprocess(const float* output,
         y2 = clamp(y2, 0.f, static_cast<float>(orig_h) - 1.f);
 
         if (x2 <= x1 || y2 <= y1) continue;
+        if (is_implausible_person_box(x1, y1, x2, y2, orig_w, orig_h)) {
+            continue;
+        }
 
         candidates.push_back({x1, y1, x2, y2, best_score, kCocoPersonClassId});
     }

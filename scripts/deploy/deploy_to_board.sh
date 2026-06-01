@@ -16,6 +16,8 @@ JPEG_LIB="${JPEG_LIB:-/home/e1525/luckfox-pico/project/app/component/third_libs/
 ROCKIT_LIB="third_party/rockit/lib/librockit.so"
 RGA_LIB="third_party/rockit/lib/librga.so"
 MPP_LIB="third_party/mpp/lib/librockchip_mpp.so"
+RKAIQ_LIB="${RKAIQ_LIB:-/home/e1525/luckfox-pico/media/isp/release_camera_engine_rkaiq_rv1106_arm-rockchip830-linux-uclibcgnueabihf/lib/librkaiq.so}"
+RKAIQ_IQ_DIR="${RKAIQ_IQ_DIR:-/home/e1525/luckfox-pico/media/isp/release_camera_engine_rkaiq_rv1106_arm-rockchip830-linux-uclibcgnueabihf/isp_iqfiles}"
 
 for required in "$BIN" "$CONFIG" "$MODEL" "$LABELS"; do
     if [ ! -f "$required" ]; then
@@ -70,6 +72,15 @@ fi
 if [ -f "$MPP_LIB" ]; then
     scp $scp_opts "$MPP_LIB" "$TARGET:$REMOTE_DIR/lib/librockchip_mpp.so"
     scp $scp_opts "$MPP_LIB" "$TARGET:$REMOTE_DIR/lib/librockchip_mpp.so.1"
+fi
+
+if [ -f "$RKAIQ_LIB" ]; then
+    scp $scp_opts "$RKAIQ_LIB" "$TARGET:$REMOTE_DIR/lib/librkaiq.so"
+fi
+
+if [ -d "$RKAIQ_IQ_DIR" ]; then
+    ssh $scp_opts "$TARGET" "mkdir -p /etc/iqfiles"
+    scp $scp_opts -r "$RKAIQ_IQ_DIR"/* "$TARGET:/etc/iqfiles/"
 fi
 
 ssh $scp_opts "$TARGET" "cat > '$REMOTE_DIR/bin/security-terminal' <<'EOF'

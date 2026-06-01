@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <string>
 
@@ -20,6 +21,7 @@
 
 #ifdef USE_RKMPI
 #include "rk_comm_rc.h"
+#include "rk_comm_sys.h"
 #include "rk_comm_video.h"
 #include "rk_comm_venc.h"
 #include "rk_mpi_mb.h"
@@ -32,6 +34,14 @@ namespace {
 
 constexpr const char* kBoundary = "luckfoxmjpeg";
 constexpr size_t kJpegBufferSize = 16 * 1024;
+constexpr float kRtspUvCorrectionStrength = 1.00f;
+constexpr double kRtspTargetUMean = 136.0;
+constexpr double kRtspTargetVMean = 132.0;
+
+struct ChromaStats {
+    double even_mean = 0.0;
+    double odd_mean = 0.0;
+};
 
 struct VectorJpegDestination {
     jpeg_destination_mgr pub;
@@ -42,6 +52,61 @@ struct VectorJpegDestination {
 uint8_t clamp_u8(int value)
 {
     return static_cast<uint8_t>(std::max(0, std::min(255, value)));
+}
+
+ChromaStats measure_chroma_plane(const uint8_t* uv_plane, int width, int height, int stride)
+{
+    ChromaStats stats;
+    if (!uv_plane || width <= 0 || height <= 0 || stride <= 0) {
+        return stats;
+    }
+
+    const int uv_height = height / 2;
+    const int visible_uv_bytes = std::min(stride, width & ~1);
+    if (uv_height <= 0 || visible_uv_bytes <= 0) {
+        return stats;
+    }
+
+    uint64_t even_sum = 0;
+    uint64_t odd_sum = 0;
+    uint64_t samples = 0;
+    for (int y = 0; y < uv_height; ++y) {
+        const uint8_t* row = uv_plane + static_cast<size_t>(y) * stride;
+        for (int x = 0; x + 1 < visible_uv_bytes; x += 2) {
+            even_sum += row[x];
+            odd_sum += row[x + 1];
+            ++samples;
+        }
+    }
+
+    if (samples > 0) {
+        stats.even_mean = static_cast<double>(even_sum) / static_cast<double>(samples);
+        stats.odd_mean = static_cast<double>(odd_sum) / static_cast<double>(samples);
+    }
+    return stats;
+}
+
+void correct_nv12_chroma_plane(uint8_t* uv_plane, int width, int height, int stride,
+                               float strength)
+{
+    if (!uv_plane || width <= 0 || height <= 0 || stride <= 0 || strength <= 0.0f) {
+        return;
+    }
+
+    const ChromaStats stats = measure_chroma_plane(uv_plane, width, height, stride);
+    const double u_offset = (kRtspTargetUMean - stats.even_mean) * static_cast<double>(strength);
+    const double v_offset = (kRtspTargetVMean - stats.odd_mean) * static_cast<double>(strength);
+    const int u_offset_i = static_cast<int>(u_offset >= 0.0 ? u_offset + 0.5 : u_offset - 0.5);
+    const int v_offset_i = static_cast<int>(v_offset >= 0.0 ? v_offset + 0.5 : v_offset - 0.5);
+    const int uv_height = height / 2;
+    const int visible_uv_bytes = std::min(stride, width & ~1);
+    for (int y = 0; y < uv_height; ++y) {
+        uint8_t* row = uv_plane + static_cast<size_t>(y) * stride;
+        for (int x = 0; x + 1 < visible_uv_bytes; x += 2) {
+            row[x] = clamp_u8(static_cast<int>(row[x]) + u_offset_i);
+            row[x + 1] = clamp_u8(static_cast<int>(row[x + 1]) + v_offset_i);
+        }
+    }
 }
 
 void nv12_to_rgb(const uint8_t* nv12, int width, int height, int stride,
@@ -456,11 +521,15 @@ bool Streamer::start_rkmpi_rtsp()
     }
 
     const RK_S32 sys_ret = RK_MPI_SYS_Init();
-    if (sys_ret != RK_SUCCESS) {
+    if (sys_ret == RK_SUCCESS) {
+        rkmpi_sys_inited_ = true;
+    } else if (sys_ret == RK_ERR_SYS_BUSY) {
+        rkmpi_sys_inited_ = false;
+        std::cout << "RTSP: RK_MPI_SYS already initialized, reusing existing system\n";
+    } else {
         std::cerr << "RTSP: RK_MPI_SYS_Init failed: 0x" << std::hex << sys_ret << std::dec << '\n';
         return false;
     }
-    rkmpi_sys_inited_ = true;
 
     rtsp_demo_ = create_rtsp_demo(config_.port);
     if (!rtsp_demo_) {
@@ -506,7 +575,9 @@ bool Streamer::init_rkmpi_venc(int width, int height, int stride)
     venc_width_ = width;
     venc_height_ = height;
     venc_stride_ = stride > 0 ? stride : width;
-    venc_vir_height_ = align_up(venc_height_, 16);
+    // Match Rockit VI->VENC examples: NV12 chroma follows the visible height
+    // (or 2-aligned height), not a 16-aligned software padding block.
+    venc_vir_height_ = align_up(venc_height_, 2);
     last_frame_pts_ = 0;
     last_rtsp_ts_ = 0;
     encoded_frames_ = 0;
@@ -579,7 +650,10 @@ bool Streamer::init_rkmpi_venc(int width, int height, int stride)
               << " bitrate=" << bitrate << "kbps"
               << " gop=" << gop
               << " requested_gop=" << requested_gop
-              << " all_intra=1\n";
+              << " color_gamut=BT601"
+              << " all_intra=1"
+              << " fallback_wb_target_uv=" << kRtspTargetUMean << "," << kRtspTargetVMean
+              << " fallback_wb_strength=" << kRtspUvCorrectionStrength << "\n";
     return true;
 #else
     (void)width;
@@ -588,6 +662,127 @@ bool Streamer::init_rkmpi_venc(int width, int height, int stride)
     return false;
 #endif
 }
+
+#ifdef USE_RKMPI
+void Streamer::push_video_frame(const VIDEO_FRAME_INFO_S& video_frame)
+{
+    std::lock_guard<std::mutex> lk(encode_mutex_);
+    if (!running_.load() || !rtsp_demo_ || !rtsp_session_) {
+        return;
+    }
+
+    const VIDEO_FRAME_S& src = video_frame.stVFrame;
+    const int width = static_cast<int>(src.u32Width);
+    const int height = static_cast<int>(src.u32Height);
+    const int frame_stride = src.u32VirWidth > 0
+        ? static_cast<int>(src.u32VirWidth)
+        : width;
+    if (width <= 0 || height <= 0 || frame_stride <= 0 || !src.pMbBlk) {
+        std::cerr << "RTSP: invalid native VI frame"
+                  << " mb=" << src.pMbBlk
+                  << " " << width << "x" << height
+                  << " stride=" << frame_stride << '\n';
+        return;
+    }
+    if (!init_rkmpi_venc(width, height, frame_stride)) {
+        return;
+    }
+
+    ++rkmpi_push_attempts_;
+    if (rkmpi_push_attempts_ == 1) {
+        std::cout << "RTSP: direct VI frame path enabled"
+                  << " vir_height=" << src.u32VirHeight
+                  << " pixel_format=" << src.enPixelFormat
+                  << " color_gamut=" << src.enColorGamut << '\n';
+    }
+
+    const int fps = config_.fps > 0 ? config_.fps : 5;
+    RK_U64 pts = src.u64PTS > 0 ? src.u64PTS : steady_time_us();
+    if (pts <= last_frame_pts_) {
+        pts = last_frame_pts_ + static_cast<RK_U64>(1000000 / fps);
+    }
+    last_frame_pts_ = pts;
+
+    const RK_S32 send_ret = RK_MPI_VENC_SendFrame(venc_channel_, &video_frame, 1000);
+    if (send_ret != RK_SUCCESS) {
+        std::cerr << "RTSP: RK_MPI_VENC_SendFrame(native) failed: 0x"
+                  << std::hex << send_ret << std::dec << '\n';
+        return;
+    }
+    ++rkmpi_send_ok_;
+
+    VENC_PACK_S pack;
+    VENC_STREAM_S stream;
+    std::memset(&pack, 0, sizeof(pack));
+    std::memset(&stream, 0, sizeof(stream));
+    stream.pstPack = &pack;
+
+    const RK_S32 get_ret = RK_MPI_VENC_GetStream(venc_channel_, &stream, 1000);
+    if (get_ret == RK_SUCCESS) {
+        ++rkmpi_get_ok_;
+        void* data = RK_MPI_MB_Handle2VirAddr(stream.pstPack->pMbBlk);
+        if (data && stream.pstPack->u32Len > 0) {
+            uint64_t rtsp_ts = pts;
+            if (rtsp_ts <= last_rtsp_ts_) {
+                rtsp_ts = last_rtsp_ts_ + static_cast<uint64_t>(1000000 / fps);
+            }
+            last_rtsp_ts_ = rtsp_ts;
+            const H264E_NALU_TYPE_E nalu_type = stream.pstPack->DataType.enH264EType;
+            const int tx_ret = rtsp_tx_video(static_cast<rtsp_session_handle>(rtsp_session_),
+                                             static_cast<const uint8_t*>(data),
+                                             static_cast<int>(stream.pstPack->u32Len),
+                                             rtsp_ts);
+            if (tx_ret < 0) {
+                ++rkmpi_tx_failures_;
+                std::cerr << "RTSP: rtsp_tx_video failed: ret=" << tx_ret
+                          << " tx_fail=" << rkmpi_tx_failures_
+                          << " push=" << rkmpi_push_attempts_
+                          << " encoded=" << encoded_frames_ << '\n';
+            }
+            rtsp_do_event(static_cast<rtsp_demo_handle>(rtsp_demo_));
+            ++encoded_frames_;
+            if (encoded_frames_ == 1 || encoded_frames_ % 150 == 0) {
+                std::cout << "RTSP frame: encoded=" << encoded_frames_
+                          << " seq=" << stream.u32Seq
+                          << " nalu=" << h264_nalu_type_name(nalu_type)
+                          << " len=" << stream.pstPack->u32Len
+                          << " input_pts=" << pts
+                          << " pack_pts=" << stream.pstPack->u64PTS
+                          << " rtsp_ts=" << rtsp_ts << '\n';
+            }
+        } else {
+            ++rkmpi_empty_packets_;
+            if (rkmpi_empty_packets_ == 1 || rkmpi_empty_packets_ % 30 == 0) {
+                std::cerr << "RTSP: empty VENC packet"
+                          << " empty=" << rkmpi_empty_packets_
+                          << " push=" << rkmpi_push_attempts_
+                          << " send_ok=" << rkmpi_send_ok_
+                          << " get_ok=" << rkmpi_get_ok_
+                          << " encoded=" << encoded_frames_
+                          << " data=" << data
+                          << " len=" << stream.pstPack->u32Len << '\n';
+            }
+        }
+        RK_MPI_VENC_ReleaseStream(venc_channel_, &stream);
+    } else {
+        ++rkmpi_get_failures_;
+        std::cerr << "RTSP: RK_MPI_VENC_GetStream timeout/fail: 0x"
+                  << std::hex << get_ret << std::dec << '\n';
+        rtsp_do_event(static_cast<rtsp_demo_handle>(rtsp_demo_));
+    }
+
+    if (rkmpi_push_attempts_ == 1 || rkmpi_push_attempts_ % 150 == 0 ||
+        (encoded_frames_ <= 2 && rkmpi_push_attempts_ <= 5)) {
+        std::cout << "RTSP stats: push=" << rkmpi_push_attempts_
+                  << " send_ok=" << rkmpi_send_ok_
+                  << " get_ok=" << rkmpi_get_ok_
+                  << " tx=" << encoded_frames_
+                  << " empty=" << rkmpi_empty_packets_
+                  << " get_fail=" << rkmpi_get_failures_
+                  << " tx_fail=" << rkmpi_tx_failures_ << '\n';
+    }
+}
+#endif
 
 void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height, int stride)
 {
@@ -638,6 +833,26 @@ void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height,
         std::memcpy(dst_uv + static_cast<size_t>(y) * frame_stride,
                     src_uv + static_cast<size_t>(y) * src_stride,
                     static_cast<size_t>(copy_bytes));
+    }
+    const bool log_chroma = rkmpi_push_attempts_ == 1 || rkmpi_push_attempts_ % 150 == 0;
+    const ChromaStats chroma_before = log_chroma
+        ? measure_chroma_plane(dst_uv, width, height, frame_stride)
+        : ChromaStats{};
+    correct_nv12_chroma_plane(dst_uv, width, height, frame_stride, kRtspUvCorrectionStrength);
+    const ChromaStats chroma_after = log_chroma
+        ? measure_chroma_plane(dst_uv, width, height, frame_stride)
+        : ChromaStats{};
+    if (log_chroma) {
+        std::cout << std::fixed << std::setprecision(2)
+                  << "RTSP chroma: push=" << rkmpi_push_attempts_
+                  << " even=" << chroma_before.even_mean
+                  << " odd=" << chroma_before.odd_mean
+                  << " -> even=" << chroma_after.even_mean
+                  << " odd=" << chroma_after.odd_mean
+                  << " target_u=" << kRtspTargetUMean
+                  << " target_v=" << kRtspTargetVMean
+                  << " strength=" << kRtspUvCorrectionStrength
+                  << std::defaultfloat << std::endl;
     }
     RK_MPI_SYS_MmzFlushCache(mb, RK_FALSE);
 

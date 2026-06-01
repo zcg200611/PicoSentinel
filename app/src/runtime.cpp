@@ -9,6 +9,7 @@
 #include <csignal>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -147,6 +148,10 @@ int SecurityTerminalApp::run_camera_mode()
         const auto infer_end = std::chrono::steady_clock::now();
 
         ++processed_frames;
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed_s = std::chrono::duration<double>(now - loop_start).count();
+        const double fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
+        const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
         if (run_detection && !detections.empty()) {
             ++alarm_frames;
             std::cout << "frame " << frame_index << ": detections="
@@ -161,19 +166,37 @@ int SecurityTerminalApp::run_camera_mode()
         }
 
         if (streamer.is_running() && frame.has_nv12()) {
+#ifdef USE_RKMPI
+            if (frame.has_native_video_frame &&
+                (config_.stream.backend == "rtsp" ||
+                 config_.stream.backend == "rkmpi" ||
+                 config_.stream.backend == "venc")) {
+                streamer.push_video_frame(frame.native_video_frame);
+            } else
+#endif
+            {
             for (const auto& det : last_detections) {
-                draw_rect_nv12(frame.nv12.data(), frame.width, frame.height,
+                draw_rect_nv12(frame.nv12.data(), frame.width, frame.height, frame.stride,
                                det.x, det.y, det.width, det.height, 255, 2);
             }
+            std::ostringstream hud;
+            hud << std::fixed << std::setprecision(1)
+                << "FPS:" << fps
+                << " DET:" << last_detections.size()
+                << " ALM:" << alarm_frames;
+            if (config_.stream.backend == "rtsp" ||
+                config_.stream.backend == "rkmpi" ||
+                config_.stream.backend == "venc") {
+                hud << " WB";
+            }
+            draw_text_nv12(frame.nv12.data(), frame.width, frame.height, frame.stride,
+                           8, 8, hud.str(), 235, 2);
             streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
+            }
         }
 
         if (processed_frames == 1 || processed_frames % status_interval == 0 ||
             (run_detection && !detections.empty())) {
-            const auto now = std::chrono::steady_clock::now();
-            const double elapsed_s = std::chrono::duration<double>(now - loop_start).count();
-            const double fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
-            const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
             const double infer_ms = std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
             const double frame_ms = std::chrono::duration<double, std::milli>(now - frame_start).count();
             std::cout << std::fixed << std::setprecision(2)
@@ -187,13 +210,15 @@ int SecurityTerminalApp::run_camera_mode()
                       << '\n';
         }
 
+        source.release(frame);
+
         if (config_.runtime.frame_interval_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(config_.runtime.frame_interval_ms));
         }
     }
 
-    streamer.stop();
     source.close();
+    streamer.stop();
 
     if (g_stop_requested) {
         std::cout << "camera loop stopped by signal\n";

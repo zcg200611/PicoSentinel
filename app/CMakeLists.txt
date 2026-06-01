@@ -38,6 +38,10 @@ if(CMAKE_CROSSCOMPILING)
     if(DEFINED ENV{LUCKFOX_THIRD_LIBS_ROOT})
         set(LUCKFOX_THIRD_LIBS_ROOT "$ENV{LUCKFOX_THIRD_LIBS_ROOT}")
     endif()
+    set(LUCKFOX_RKAIQ_ROOT "$ENV{HOME}/luckfox-pico/media/isp/release_camera_engine_rkaiq_rv1106_arm-rockchip830-linux-uclibcgnueabihf")
+    if(DEFINED ENV{LUCKFOX_RKAIQ_ROOT})
+        set(LUCKFOX_RKAIQ_ROOT "$ENV{LUCKFOX_RKAIQ_ROOT}")
+    endif()
 
     target_link_directories(security-terminal PRIVATE
         ${THIRD_PARTY_DIR}/rknn/lib
@@ -45,17 +49,26 @@ if(CMAKE_CROSSCOMPILING)
         ${THIRD_PARTY_DIR}/rockit/lib
         ${THIRD_PARTY_DIR}/mpp/lib
         ${THIRD_PARTY_DIR}/rtsp/lib
+        ${LUCKFOX_RKAIQ_ROOT}/lib
     )
     target_include_directories(security-terminal PRIVATE
         ${LUCKFOX_THIRD_LIBS_ROOT}/include/libjpeg9
         ${THIRD_PARTY_DIR}/rockit/include/rockit/mpi
         ${THIRD_PARTY_DIR}/rtsp/include
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq/algos
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq/common
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq/iq_parser
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq/iq_parser_v2
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq/xcore
+        ${LUCKFOX_RKAIQ_ROOT}/include/rkaiq/uAPI2
     )
     target_link_libraries(security-terminal PRIVATE
         rknnmrt
         rtsp
         rockit
         rockchip_mpp
+        rkaiq
         rga
         jpeg
         pthread

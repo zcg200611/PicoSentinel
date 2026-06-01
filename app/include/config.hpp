@@ -18,6 +18,7 @@ struct InputConfig {
     int camera_width = 320;
     int camera_height = 320;
     int camera_channel = 0;
+    std::string iq_dir = "/etc/iqfiles";
 };
 
 struct AlarmConfig {

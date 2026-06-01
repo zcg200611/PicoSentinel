@@ -10,6 +10,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef USE_RKMPI
+#include "rk_comm_video.h"
+#endif
+
 // MJPEG over HTTP 推流器（纯软件实现，无 MPP/RTSP 依赖）
 // VLC 播放地址: http://<板端IP>:<port>/
 class Streamer {
@@ -20,6 +24,9 @@ public:
     bool start();
     // 推送一帧 NV12 数据（线程安全），内部做 NV12→JPEG 编码
     void push_frame(const uint8_t* nv12_data, int width, int height, int stride = 0);
+#ifdef USE_RKMPI
+    void push_video_frame(const VIDEO_FRAME_INFO_S& frame);
+#endif
     void stop();
 
     bool is_running() const { return running_.load(); }

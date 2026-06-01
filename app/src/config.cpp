@@ -47,6 +47,7 @@ void apply_value(AppConfig& config, const std::string& section, const std::strin
         else if (key == "camera_width") config.input.camera_width = std::stoi(value);
         else if (key == "camera_height") config.input.camera_height = std::stoi(value);
         else if (key == "camera_channel") config.input.camera_channel = std::stoi(value);
+        else if (key == "iq_dir") config.input.iq_dir = value;
     } else if (section == "alarm") {
         if (key == "enable_save_image") config.alarm.enable_save_image = parse_bool(value);
         else if (key == "save_dir") config.alarm.save_dir = value;
