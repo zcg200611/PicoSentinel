@@ -157,6 +157,35 @@ uint64_t steady_time_us()
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+int align_up(int value, int alignment)
+{
+    return ((value + alignment - 1) / alignment) * alignment;
+}
+
+#ifdef USE_RKMPI
+const char* h264_nalu_type_name(H264E_NALU_TYPE_E type)
+{
+    switch (type) {
+    case H264E_NALU_BSLICE:
+        return "B";
+    case H264E_NALU_PSLICE:
+        return "P";
+    case H264E_NALU_ISLICE:
+        return "I";
+    case H264E_NALU_IDRSLICE:
+        return "IDR";
+    case H264E_NALU_SEI:
+        return "SEI";
+    case H264E_NALU_SPS:
+        return "SPS";
+    case H264E_NALU_PPS:
+        return "PPS";
+    default:
+        return "UNKNOWN";
+    }
+}
+#endif
+
 std::string http_stream_header()
 {
     return "HTTP/1.0 200 OK\r\n"
@@ -477,6 +506,16 @@ bool Streamer::init_rkmpi_venc(int width, int height, int stride)
     venc_width_ = width;
     venc_height_ = height;
     venc_stride_ = stride > 0 ? stride : width;
+    venc_vir_height_ = align_up(venc_height_, 16);
+    last_frame_pts_ = 0;
+    last_rtsp_ts_ = 0;
+    encoded_frames_ = 0;
+    rkmpi_push_attempts_ = 0;
+    rkmpi_send_ok_ = 0;
+    rkmpi_get_ok_ = 0;
+    rkmpi_empty_packets_ = 0;
+    rkmpi_get_failures_ = 0;
+    rkmpi_tx_failures_ = 0;
 
     VENC_CHN_ATTR_S attr;
     std::memset(&attr, 0, sizeof(attr));
@@ -486,14 +525,17 @@ bool Streamer::init_rkmpi_venc(int width, int height, int stride)
     attr.stVencAttr.u32PicWidth = static_cast<RK_U32>(venc_width_);
     attr.stVencAttr.u32PicHeight = static_cast<RK_U32>(venc_height_);
     attr.stVencAttr.u32VirWidth = static_cast<RK_U32>(venc_stride_);
-    attr.stVencAttr.u32VirHeight = static_cast<RK_U32>(venc_height_);
+    attr.stVencAttr.u32VirHeight = static_cast<RK_U32>(venc_vir_height_);
     attr.stVencAttr.u32StreamBufCnt = 4;
-    attr.stVencAttr.u32BufSize = static_cast<RK_U32>(venc_stride_ * venc_height_ * 3 / 2);
+    attr.stVencAttr.u32BufSize = static_cast<RK_U32>(venc_stride_ * venc_vir_height_ * 3 / 2);
     attr.stVencAttr.enMirror = MIRROR_NONE;
     attr.stVencAttr.bByFrame = RK_TRUE;
 
     const int fps = config_.fps > 0 ? config_.fps : 5;
-    const int gop = config_.gop > 0 ? config_.gop : fps * 2;
+    const int requested_gop = config_.gop > 0 ? config_.gop : fps;
+    // RV1106/Rockit 2024 rejects RK_MPI_VENC_RequestIDR and stalls on
+    // SendFrameEx(IDR). Use all-intra GOP=1 so RTSP clients can join anytime.
+    const int gop = 1;
     const int bitrate = config_.bitrate_kbps > 0 ? config_.bitrate_kbps : 1024;
     attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
     attr.stRcAttr.stH264Cbr.u32BitRate = static_cast<RK_U32>(bitrate);
@@ -532,9 +574,12 @@ bool Streamer::init_rkmpi_venc(int width, int height, int stride)
     std::cout << "RKMPI/VENC H.264: chn=" << venc_channel_
               << " " << venc_width_ << "x" << venc_height_
               << " stride=" << venc_stride_
+              << " vir_height=" << venc_vir_height_
               << " fps=" << fps
               << " bitrate=" << bitrate << "kbps"
-              << " gop=" << gop << '\n';
+              << " gop=" << gop
+              << " requested_gop=" << requested_gop
+              << " all_intra=1\n";
     return true;
 #else
     (void)width;
@@ -552,22 +597,15 @@ void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height,
         return;
     }
 
-    const auto now = std::chrono::steady_clock::now();
     const int fps = config_.fps > 0 ? config_.fps : 5;
-    const auto min_interval = std::chrono::milliseconds(1000 / fps);
-    if (last_push_time_.time_since_epoch().count() != 0 &&
-        now - last_push_time_ < min_interval) {
-        rtsp_do_event(static_cast<rtsp_demo_handle>(rtsp_demo_));
-        return;
-    }
-    last_push_time_ = now;
 
     const int frame_stride = stride > 0 ? stride : width;
     if (!init_rkmpi_venc(width, height, frame_stride)) {
         return;
     }
+    ++rkmpi_push_attempts_;
 
-    const size_t frame_size = static_cast<size_t>(frame_stride) * height * 3 / 2;
+    const size_t frame_size = static_cast<size_t>(frame_stride) * venc_vir_height_ * 3 / 2;
     MB_BLK mb = nullptr;
     RK_S32 ret = RK_MPI_SYS_MmzAlloc(&mb, nullptr, nullptr, static_cast<RK_U32>(frame_size));
     if (ret != RK_SUCCESS || !mb) {
@@ -582,7 +620,25 @@ void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height,
         RK_MPI_SYS_Free(mb);
         return;
     }
-    std::memcpy(dst, nv12_data, frame_size);
+    auto* dst_u8 = static_cast<uint8_t*>(dst);
+    std::memset(dst_u8, 0, frame_size);
+
+    const int src_stride = stride > 0 ? stride : width;
+    const int copy_bytes = std::min(width, std::min(src_stride, frame_stride));
+    const uint8_t* src_y = nv12_data;
+    const uint8_t* src_uv = nv12_data + static_cast<size_t>(src_stride) * height;
+    uint8_t* dst_y = dst_u8;
+    uint8_t* dst_uv = dst_u8 + static_cast<size_t>(frame_stride) * venc_vir_height_;
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(dst_y + static_cast<size_t>(y) * frame_stride,
+                    src_y + static_cast<size_t>(y) * src_stride,
+                    static_cast<size_t>(copy_bytes));
+    }
+    for (int y = 0; y < height / 2; ++y) {
+        std::memcpy(dst_uv + static_cast<size_t>(y) * frame_stride,
+                    src_uv + static_cast<size_t>(y) * src_stride,
+                    static_cast<size_t>(copy_bytes));
+    }
     RK_MPI_SYS_MmzFlushCache(mb, RK_FALSE);
 
     VIDEO_FRAME_INFO_S frame;
@@ -591,17 +647,19 @@ void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height,
     frame.stVFrame.u32Width = static_cast<RK_U32>(width);
     frame.stVFrame.u32Height = static_cast<RK_U32>(height);
     frame.stVFrame.u32VirWidth = static_cast<RK_U32>(frame_stride);
-    frame.stVFrame.u32VirHeight = static_cast<RK_U32>(height);
+    frame.stVFrame.u32VirHeight = static_cast<RK_U32>(venc_vir_height_);
     frame.stVFrame.enField = VIDEO_FIELD_FRAME;
     frame.stVFrame.enPixelFormat = RK_FMT_YUV420SP;
     frame.stVFrame.enVideoFormat = VIDEO_FORMAT_LINEAR;
     frame.stVFrame.enCompressMode = COMPRESS_MODE_NONE;
     frame.stVFrame.enDynamicRange = DYNAMIC_RANGE_SDR8;
     frame.stVFrame.enColorGamut = COLOR_GAMUT_BT601;
-    RK_U64 pts = 0;
-    if (RK_MPI_SYS_GetCurPTS(&pts) != RK_SUCCESS || pts == 0) {
-        pts = steady_time_us();
+    frame.stVFrame.u32TimeRef = static_cast<RK_U32>(rkmpi_push_attempts_);
+    RK_U64 pts = steady_time_us();
+    if (pts <= last_frame_pts_) {
+        pts = last_frame_pts_ + static_cast<RK_U64>(1000000 / fps);
     }
+    last_frame_pts_ = pts;
     frame.stVFrame.u64PTS = pts;
 
     ret = RK_MPI_VENC_SendFrame(venc_channel_, &frame, 1000);
@@ -611,6 +669,7 @@ void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height,
         RK_MPI_SYS_Free(mb);
         return;
     }
+    ++rkmpi_send_ok_;
 
     VENC_PACK_S pack;
     VENC_STREAM_S stream;
@@ -620,19 +679,67 @@ void Streamer::push_frame_rkmpi(const uint8_t* nv12_data, int width, int height,
 
     ret = RK_MPI_VENC_GetStream(venc_channel_, &stream, 1000);
     if (ret == RK_SUCCESS) {
+        ++rkmpi_get_ok_;
         void* data = RK_MPI_MB_Handle2VirAddr(stream.pstPack->pMbBlk);
         if (data && stream.pstPack->u32Len > 0) {
-            rtsp_tx_video(static_cast<rtsp_session_handle>(rtsp_session_),
-                          static_cast<const uint8_t*>(data),
-                          static_cast<int>(stream.pstPack->u32Len),
-                          stream.pstPack->u64PTS ? stream.pstPack->u64PTS : pts);
+            uint64_t rtsp_ts = pts;
+            if (rtsp_ts <= last_rtsp_ts_) {
+                rtsp_ts = last_rtsp_ts_ + static_cast<uint64_t>(1000000 / fps);
+            }
+            last_rtsp_ts_ = rtsp_ts;
+            const H264E_NALU_TYPE_E nalu_type = stream.pstPack->DataType.enH264EType;
+            const int tx_ret = rtsp_tx_video(static_cast<rtsp_session_handle>(rtsp_session_),
+                                             static_cast<const uint8_t*>(data),
+                                             static_cast<int>(stream.pstPack->u32Len),
+                                             rtsp_ts);
+            if (tx_ret < 0) {
+                ++rkmpi_tx_failures_;
+                std::cerr << "RTSP: rtsp_tx_video failed: ret=" << tx_ret
+                          << " tx_fail=" << rkmpi_tx_failures_
+                          << " push=" << rkmpi_push_attempts_
+                          << " encoded=" << encoded_frames_ << '\n';
+            }
             rtsp_do_event(static_cast<rtsp_demo_handle>(rtsp_demo_));
+            ++encoded_frames_;
+            if (encoded_frames_ == 1 || encoded_frames_ % 150 == 0) {
+                std::cout << "RTSP frame: encoded=" << encoded_frames_
+                          << " seq=" << stream.u32Seq
+                          << " nalu=" << h264_nalu_type_name(nalu_type)
+                          << " len=" << stream.pstPack->u32Len
+                          << " input_pts=" << pts
+                          << " pack_pts=" << stream.pstPack->u64PTS
+                          << " rtsp_ts=" << rtsp_ts << '\n';
+            }
+        } else {
+            ++rkmpi_empty_packets_;
+            if (rkmpi_empty_packets_ == 1 || rkmpi_empty_packets_ % 30 == 0) {
+                std::cerr << "RTSP: empty VENC packet"
+                          << " empty=" << rkmpi_empty_packets_
+                          << " push=" << rkmpi_push_attempts_
+                          << " send_ok=" << rkmpi_send_ok_
+                          << " get_ok=" << rkmpi_get_ok_
+                          << " encoded=" << encoded_frames_
+                          << " data=" << data
+                          << " len=" << stream.pstPack->u32Len << '\n';
+            }
         }
         RK_MPI_VENC_ReleaseStream(venc_channel_, &stream);
     } else {
+        ++rkmpi_get_failures_;
         std::cerr << "RTSP: RK_MPI_VENC_GetStream timeout/fail: 0x"
                   << std::hex << ret << std::dec << '\n';
         rtsp_do_event(static_cast<rtsp_demo_handle>(rtsp_demo_));
+    }
+
+    if (rkmpi_push_attempts_ == 1 || rkmpi_push_attempts_ % 150 == 0 ||
+        (encoded_frames_ <= 2 && rkmpi_push_attempts_ <= 5)) {
+        std::cout << "RTSP stats: push=" << rkmpi_push_attempts_
+                  << " send_ok=" << rkmpi_send_ok_
+                  << " get_ok=" << rkmpi_get_ok_
+                  << " tx=" << encoded_frames_
+                  << " empty=" << rkmpi_empty_packets_
+                  << " get_fail=" << rkmpi_get_failures_
+                  << " tx_fail=" << rkmpi_tx_failures_ << '\n';
     }
 
     RK_MPI_SYS_Free(mb);
@@ -654,6 +761,19 @@ void Streamer::stop_rkmpi()
         RK_MPI_VENC_DestroyChn(venc_channel_);
         rkmpi_venc_inited_ = false;
     }
+    venc_width_ = 0;
+    venc_height_ = 0;
+    venc_stride_ = 0;
+    venc_vir_height_ = 0;
+    last_frame_pts_ = 0;
+    last_rtsp_ts_ = 0;
+    encoded_frames_ = 0;
+    rkmpi_push_attempts_ = 0;
+    rkmpi_send_ok_ = 0;
+    rkmpi_get_ok_ = 0;
+    rkmpi_empty_packets_ = 0;
+    rkmpi_get_failures_ = 0;
+    rkmpi_tx_failures_ = 0;
     if (rtsp_session_) {
         rtsp_del_session(static_cast<rtsp_session_handle>(rtsp_session_));
         rtsp_session_ = nullptr;

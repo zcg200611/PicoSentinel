@@ -82,6 +82,10 @@ int SecurityTerminalApp::run_camera_mode()
 {
     std::cout << "camera max frames: " << config_.runtime.camera_max_frames << '\n';
     std::cout << "frame interval ms: " << config_.runtime.frame_interval_ms << '\n';
+    const int detect_interval = config_.runtime.detect_interval_frames > 0
+        ? config_.runtime.detect_interval_frames
+        : 1;
+    std::cout << "detect interval frames: " << detect_interval << '\n';
 
     g_stop_requested = 0;
     std::signal(SIGINT, request_stop);
@@ -114,28 +118,36 @@ int SecurityTerminalApp::run_camera_mode()
         : 10;
 
     int processed_frames = 0;
+    int detected_frames = 0;
     int alarm_frames = 0;
+    std::vector<Detection> last_detections;
     const auto loop_start = std::chrono::steady_clock::now();
 
     for (int frame_index = 0;
          !g_stop_requested && (max_frames <= 0 || frame_index < max_frames);
          ++frame_index) {
         const auto frame_start = std::chrono::steady_clock::now();
+        const bool run_detection = (frame_index % detect_interval) == 0;
 
         ImageFrame frame;
-        if (!source.read(frame)) {
+        if (!source.read(frame, run_detection)) {
             std::cout << "no camera frame available" << '\n';
             break;
         }
 
+        std::vector<Detection> detections;
         const auto infer_start = std::chrono::steady_clock::now();
-        const auto detections = frame.has_rgb()
-            ? detector.detect_rgb(frame.rgb.data(), frame.width, frame.height)
-            : detector.detect_image(frame.source);
+        if (run_detection) {
+            detections = frame.has_rgb()
+                ? detector.detect_rgb(frame.rgb.data(), frame.width, frame.height)
+                : detector.detect_image(frame.source);
+            last_detections = detections;
+            ++detected_frames;
+        }
         const auto infer_end = std::chrono::steady_clock::now();
 
         ++processed_frames;
-        if (!detections.empty()) {
+        if (run_detection && !detections.empty()) {
             ++alarm_frames;
             std::cout << "frame " << frame_index << ": detections="
                       << detections.size() << " seq=" << frame.sequence << '\n';
@@ -146,29 +158,30 @@ int SecurityTerminalApp::run_camera_mode()
             }
             alarm.handle_event(frame.source, detections);
 
-            // 在 NV12 帧上画检测框，推送 MJPEG 流
-            if (streamer.is_running() && frame.has_nv12()) {
-                for (const auto& det : detections) {
-                    draw_rect_nv12(frame.nv12.data(), frame.width, frame.height,
-                                   det.x, det.y, det.width, det.height, 255, 2);
-                }
-                streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
+        }
+
+        if (streamer.is_running() && frame.has_nv12()) {
+            for (const auto& det : last_detections) {
+                draw_rect_nv12(frame.nv12.data(), frame.width, frame.height,
+                               det.x, det.y, det.width, det.height, 255, 2);
             }
-        } else if (streamer.is_running() && frame.has_nv12()) {
-            // 无检测结果时也推送原始帧
             streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
         }
 
-        if (processed_frames == 1 || processed_frames % status_interval == 0 || !detections.empty()) {
+        if (processed_frames == 1 || processed_frames % status_interval == 0 ||
+            (run_detection && !detections.empty())) {
             const auto now = std::chrono::steady_clock::now();
             const double elapsed_s = std::chrono::duration<double>(now - loop_start).count();
             const double fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
+            const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
             const double infer_ms = std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
             const double frame_ms = std::chrono::duration<double, std::milli>(now - frame_start).count();
             std::cout << std::fixed << std::setprecision(2)
                       << "status: frames=" << processed_frames
+                      << " detected=" << detected_frames
                       << " alarms=" << alarm_frames
                       << " fps=" << fps
+                      << " detect_fps=" << detect_fps
                       << " infer_ms=" << infer_ms
                       << " frame_ms=" << frame_ms
                       << '\n';

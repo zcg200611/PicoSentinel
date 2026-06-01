@@ -34,7 +34,7 @@ public:
     explicit ImageSource(InputConfig config);
 
     bool open();
-    bool read(ImageFrame& frame);
+    bool read(ImageFrame& frame, bool need_rgb = true);
     void close();
 
 private:

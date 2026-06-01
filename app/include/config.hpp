@@ -53,7 +53,7 @@ struct StreamConfig {
     int quality = 60;
     int fps = 5;
     int bitrate_kbps = 1024;
-    int gop = 10;
+    int gop = 1;
     int venc_channel = 7;
 };
 
@@ -61,6 +61,7 @@ struct RuntimeConfig {
     int camera_max_frames = 0;
     int frame_interval_ms = 200;
     int status_interval_frames = 10;
+    int detect_interval_frames = 1;
 };
 
 struct AppConfig {

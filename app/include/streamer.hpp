@@ -51,6 +51,16 @@ private:
     int venc_width_ = 0;
     int venc_height_ = 0;
     int venc_stride_ = 0;
+    int venc_vir_height_ = 0;
+    uint64_t last_frame_pts_ = 0;
+    uint64_t last_rtsp_ts_ = 0;
+    uint64_t encoded_frames_ = 0;
+    uint64_t rkmpi_push_attempts_ = 0;
+    uint64_t rkmpi_send_ok_ = 0;
+    uint64_t rkmpi_get_ok_ = 0;
+    uint64_t rkmpi_empty_packets_ = 0;
+    uint64_t rkmpi_get_failures_ = 0;
+    uint64_t rkmpi_tx_failures_ = 0;
     void* rtsp_demo_ = nullptr;
     void* rtsp_session_ = nullptr;
 

@@ -29,6 +29,10 @@ target_include_directories(security-terminal PRIVATE
 if(CMAKE_CROSSCOMPILING)
     # RV1106 / ARM cross-compile — link real RKNN
     target_compile_definitions(security-terminal PRIVATE USE_RKNN USE_RKMPI)
+    set_target_properties(security-terminal PROPERTIES
+        BUILD_RPATH "\$ORIGIN/../lib"
+        INSTALL_RPATH "\$ORIGIN/../lib"
+    )
 
     set(LUCKFOX_THIRD_LIBS_ROOT "$ENV{HOME}/luckfox-pico/project/app/component/third_libs")
     if(DEFINED ENV{LUCKFOX_THIRD_LIBS_ROOT})

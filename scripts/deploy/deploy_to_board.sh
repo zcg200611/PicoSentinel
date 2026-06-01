@@ -42,7 +42,7 @@ scp_opts="-o ControlPath=$CTRL_SOCKET"
 echo "Deploy target: $TARGET:$REMOTE_DIR"
 ssh $scp_opts "$TARGET" "mkdir -p '$REMOTE_DIR/bin' '$REMOTE_DIR/config' '$REMOTE_DIR/models' '$REMOTE_DIR/test_images' '$REMOTE_DIR/logs/events' '$REMOTE_DIR/lib'"
 
-scp $scp_opts "$BIN"    "$TARGET:$REMOTE_DIR/bin/security-terminal"
+scp $scp_opts "$BIN"    "$TARGET:$REMOTE_DIR/bin/security-terminal.real"
 scp $scp_opts "$CONFIG" "$TARGET:$REMOTE_DIR/config/security-terminal.ini"
 scp $scp_opts "$MODEL"  "$TARGET:$REMOTE_DIR/models/security_detect.rknn"
 scp $scp_opts "$LABELS" "$TARGET:$REMOTE_DIR/models/security_labels.txt"
@@ -69,14 +69,21 @@ fi
 
 if [ -f "$MPP_LIB" ]; then
     scp $scp_opts "$MPP_LIB" "$TARGET:$REMOTE_DIR/lib/librockchip_mpp.so"
-    ssh $scp_opts "$TARGET" "ln -sf '$REMOTE_DIR/lib/librockchip_mpp.so' '$REMOTE_DIR/lib/librockchip_mpp.so.1'"
+    scp $scp_opts "$MPP_LIB" "$TARGET:$REMOTE_DIR/lib/librockchip_mpp.so.1"
 fi
 
-ssh $scp_opts "$TARGET" "chmod +x '$REMOTE_DIR/bin/security-terminal'"
+ssh $scp_opts "$TARGET" "cat > '$REMOTE_DIR/bin/security-terminal' <<'EOF'
+#!/bin/sh
+APP_DIR=/opt/luckfox-ai-security
+export LD_LIBRARY_PATH=\"\$APP_DIR/lib:\${LD_LIBRARY_PATH:-}\"
+exec \"\$APP_DIR/bin/security-terminal.real\" \"\$@\"
+EOF
+chmod +x '$REMOTE_DIR/bin/security-terminal' '$REMOTE_DIR/bin/security-terminal.real'
+chmod 644 '$REMOTE_DIR/lib'/*.so* 2>/dev/null || true"
 
 echo "Remote file check:"
-ssh $scp_opts "$TARGET" "ls -l '$REMOTE_DIR/bin/security-terminal' '$REMOTE_DIR/models/security_detect.rknn'; command -v sha256sum >/dev/null 2>&1 && sha256sum '$REMOTE_DIR/bin/security-terminal' '$REMOTE_DIR/models/security_detect.rknn' || true"
+ssh $scp_opts "$TARGET" "ls -l '$REMOTE_DIR/bin/security-terminal' '$REMOTE_DIR/bin/security-terminal.real' '$REMOTE_DIR/models/security_detect.rknn'; command -v sha256sum >/dev/null 2>&1 && sha256sum '$REMOTE_DIR/bin/security-terminal.real' '$REMOTE_DIR/models/security_detect.rknn' || true"
 
 echo "Deploy complete."
 echo "Manual test command on board:"
-echo "  LD_LIBRARY_PATH=$REMOTE_DIR/lib:\$LD_LIBRARY_PATH $REMOTE_DIR/bin/security-terminal $REMOTE_DIR/config/security-terminal.ini"
+echo "  $REMOTE_DIR/bin/security-terminal $REMOTE_DIR/config/security-terminal.ini"

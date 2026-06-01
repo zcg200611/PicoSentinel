@@ -1,0 +1,50 @@
+--- a/include/config.hpp
++++ b/include/config.hpp
+@@ -53,7 +53,7 @@
+     int quality = 60;
+     int fps = 5;
+     int bitrate_kbps = 1024;
+-    int gop = 10;
++    int gop = 1;
+     int venc_channel = 7;
+ };
+ 
+--- a/src/streamer.cpp
++++ b/src/streamer.cpp
+@@ -647,6 +647,7 @@
+     frame.stVFrame.enCompressMode = COMPRESS_MODE_NONE;
+     frame.stVFrame.enDynamicRange = DYNAMIC_RANGE_SDR8;
+     frame.stVFrame.enColorGamut = COLOR_GAMUT_BT601;
++    frame.stVFrame.u32TimeRef = static_cast<RK_U32>(encoded_frames_);
+     RK_U64 pts = steady_time_us();
+     if (pts <= last_frame_pts_) {
+         pts = last_frame_pts_ + static_cast<RK_U64>(1000000 / fps);
+@@ -672,7 +673,9 @@
+     if (ret == RK_SUCCESS) {
+         void* data = RK_MPI_MB_Handle2VirAddr(stream.pstPack->pMbBlk);
+         if (data && stream.pstPack->u32Len > 0) {
+-            uint64_t rtsp_ts = pts;
++            // Use the PTS returned by VENC, not the local input timestamp.
++            // This is the same direction used by Luckfox/Rockchip RTSP examples.
++            uint64_t rtsp_ts = stream.pstPack->u64PTS != 0 ? stream.pstPack->u64PTS : pts;
+             if (rtsp_ts <= last_rtsp_ts_) {
+                 rtsp_ts = last_rtsp_ts_ + static_cast<uint64_t>(1000000 / fps);
+             }
+@@ -683,13 +686,15 @@
+                           rtsp_ts);
+             rtsp_do_event(static_cast<rtsp_demo_handle>(rtsp_demo_));
+             ++encoded_frames_;
+-            if (encoded_frames_ == 1 || encoded_frames_ % 60 == 0) {
++            if (encoded_frames_ == 1 || encoded_frames_ % 30 == 0) {
+                 const uint32_t checksum = nv12_sample_checksum(nv12_data, width, height, src_stride);
+                 std::cout << "RTSP frame: encoded=" << encoded_frames_
+                           << " seq=" << stream.u32Seq
+                           << " len=" << stream.pstPack->u32Len
+                           << " src_y_checksum=0x" << std::hex << checksum << std::dec
+-                          << " pts=" << rtsp_ts << '\n';
++                          << " input_pts=" << pts
++                          << " pack_pts=" << stream.pstPack->u64PTS
++                          << " rtsp_ts=" << rtsp_ts << '\n';
+             }
+         }
+         RK_MPI_VENC_ReleaseStream(venc_channel_, &stream);

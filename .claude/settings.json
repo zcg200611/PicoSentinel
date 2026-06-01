@@ -31,7 +31,9 @@
       "Bash(ffprobe -v quiet -show_streams /tmp/frame_v2.jpg)",
       "Bash(timeout 10 /snap/bin/vlc --no-audio --play-and-exit --intf dummy http://172.32.0.93:8080/ vlc://quit)",
       "Bash(python3)",
-      "Bash(curl -s --max-time 4 -o /tmp/mjpeg_v4.bin http://172.32.0.93:8080/)"
+      "Bash(curl -s --max-time 4 -o /tmp/mjpeg_v4.bin http://172.32.0.93:8080/)",
+      "Bash(sshpass -p luckfox ssh root@172.32.0.93 \"killall -9 security-terminal rkipc 2>/dev/null; sleep 1; echo 'old process killed'\")",
+      "Bash(ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=yes -o ConnectTimeout=5 root@172.32.0.93 \"echo connected\")"
     ],
     "additionalDirectories": [
       "/home/e1525/luckfox-pico/media/rockit/rockit/mpi/sdk/include"

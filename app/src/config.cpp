@@ -70,6 +70,7 @@ void apply_value(AppConfig& config, const std::string& section, const std::strin
         if (key == "camera_max_frames") config.runtime.camera_max_frames = std::stoi(value);
         else if (key == "frame_interval_ms") config.runtime.frame_interval_ms = std::stoi(value);
         else if (key == "status_interval_frames") config.runtime.status_interval_frames = std::stoi(value);
+        else if (key == "detect_interval_frames") config.runtime.detect_interval_frames = std::stoi(value);
     } else if (section == "stream") {
         if (key == "enabled") config.stream.enabled = parse_bool(value);
         else if (key == "backend") config.stream.backend = value;

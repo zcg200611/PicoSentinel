@@ -191,7 +191,7 @@ bool ImageSource::open()
     return false;
 }
 
-bool ImageSource::read(ImageFrame& frame)
+bool ImageSource::read(ImageFrame& frame, bool need_rgb)
 {
     if (!opened_) {
         return false;
@@ -262,8 +262,9 @@ bool ImageSource::read(ImageFrame& frame)
         std::memcpy(frame.nv12.data(), nv12_src, nv12_len);
         frame.nv12_size = nv12_len;
 
-        // NV12 → RGB（推理用）
-        nv12_to_rgb(nv12_src, camera_width_, camera_height_, camera_stride_, camera_stride_, frame.rgb);
+        if (need_rgb) {
+            nv12_to_rgb(nv12_src, camera_width_, camera_height_, camera_stride_, camera_stride_, frame.rgb);
+        }
 
         if (frames_read_ == 0) {
             std::cout << "camera frame: " << camera_width_ << "x" << camera_height_

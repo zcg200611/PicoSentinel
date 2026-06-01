@@ -38,3 +38,4 @@
 | `camera_max_frames` | 摄像头最多处理帧数，`0` 表示不限帧，使用 Ctrl-C 或服务停止退出 |
 | `frame_interval_ms` | 每帧间隔，降低 CPU/NPU 和内存压力 |
 | `status_interval_frames` | 每隔多少帧输出一次实时处理状态 |
+| `detect_interval_frames` | 每隔多少帧运行一次检测，非检测帧只推流 |
