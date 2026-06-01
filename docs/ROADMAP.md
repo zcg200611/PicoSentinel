@@ -39,8 +39,21 @@
 - 已接入实时检测循环，支持 `camera_max_frames = 0` 长运行、SIGINT/SIGTERM 退出、帧率节流和运行状态统计。
 - 控制帧率，避免 256 MB RAM 下内存压力过高。
 
-## M5：告警和自启动
+## M5：RTSP 推流 + ISP 色彩校准 ✅ (已完成)
 
+- 实现 RKMPI VENC 硬件 H.264 编码（gop=1 all-intra 解决 RV1106 不支持 IDR 请求的问题）。
+- 接入 Rockchip librtsp 轻量 RTSP 服务器，支持 VLC 等客户端实时观看。
+- 解决 V4L2 采集链路色彩偏差问题：从 V4L2 → CPU copy → MMZ 改为 rkaiq + VI → VENC 直通路径。
+- 集成 rkaiq 3A 引擎（AWB 自动白平衡、AE 自动曝光、CCM 色彩校正），加载 SC3336 IQ 校准文件。
+- 实现 VI 设备初始化完整序列：Dev → Pipe → Channel（参照 Rockchip simple_vi_bind_venc_rtsp 示例）。
+- 保留软件 WB 修正作为 fallback（CPU copy 路径的 U/V 通道偏移修正）。
+- NV12 → RGB 转换 + JPEG 编码用于 MJPEG/HTTP 推流。
+- ~16.5fps 稳定推流（576x324 NV12），推流管道零丢帧。
+- 帧率、检测数、告警计数 HUD 显示（当前 fallback 路径叠加）。
+
+## M6：检测框叠加 + 告警完善
+
+- 在直通路径上叠加检测框（通过 RGA 硬件或 VPSS）。
 - 保存告警图片或事件摘要。
 - 接入 GPIO 告警。
 - 接入 MQTT 上报。

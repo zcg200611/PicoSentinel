@@ -1,3 +1,28 @@
+// ============================================================================
+// image_source.cpp — 图像采集模块
+//
+// 本文件负责从摄像头或图片文件获取视频帧，支持两种后端：
+//
+// 后端 1：RKMPI/VI（推荐，RV1106 硬件加速路径）
+//   通过 Rockchip MPI 的 VI（Video Input）单元从 ISP 获取帧。
+//   初始化顺序：
+//     rkaiq 启动（AWB/AE/CCM）→ SYS Init → VI Dev Init → Dev Enable →
+//     Dev Bind Pipe → Set Chn Attr → Enable Chn → GetChnFrame
+//   输出 NV12 格式的 VIDEO_FRAME_INFO_S（带 DMABUF，可直接送 VENC）。
+//
+// 后端 2：V4L2（通用 Linux 视频路径，fallback）
+//   通过标准的 V4L2（Video4Linux2）接口从 /dev/video* 设备读取帧。
+//   使用 MMAP 方式映射内核缓冲区，输出 NV12 格式。
+//
+// 图片模式：
+//   直接加载单张 JPG/PNG 文件（用于离线测试）。
+//
+// NV12 帧格式说明：
+//   Y 平面：w × h 字节（亮度），UV 平面：w/2 × h/2 字节（色度）
+//   UV 交错存储：U0 V0 U1 V1 U2 V2 ...
+//   stride 可能 > width（硬件对齐填充），寻址必须用 stride。
+// ============================================================================
+
 #include "image_source.hpp"
 
 #include <algorithm>
@@ -25,6 +50,9 @@
 
 namespace {
 
+// ============================================================================
+// clamp_u8 — 将 int 值截取到 uint8 范围
+// ============================================================================
 uint8_t clamp_u8(int value)
 {
     return static_cast<uint8_t>(std::max(0, std::min(255, value)));
@@ -77,12 +105,24 @@ const char* fourcc_to_string(uint32_t fourcc, char (&text)[5])
     return text;
 }
 
+// ============================================================================
+// is_rkmpi_camera_device — 判断设备名是否是 RKMPI/VI 后端
+// ============================================================================
 bool is_rkmpi_camera_device(const std::string& device)
 {
     return device == "rkmpi" || device == "mpi" || device == "vi" ||
            device == "rockit";
 }
 
+// ============================================================================
+// rkaiq 回调函数
+//
+// rkaiq（Rockchip AIQ）是 ISP 的 3A（AE/AWB/AF）算法库。
+// 它从 ISP 硬件接收统计数据，计算曝光/白平衡/对焦参数，写回 ISP。
+//
+// 这两个回调注册给 rkaiq，用于接收错误和帧起始事件。
+// rkaiq_metadata_callback 在每帧 ISP 处理开始时被调用，打印 frame_id。
+// ============================================================================
 #ifdef USE_RKMPI
 XCamReturn rkaiq_error_callback(rk_aiq_err_msg_t* msg)
 {
@@ -124,11 +164,15 @@ bool ImageSource::open()
         return true;
     }
 
+    // ==========================================================================
+    // 相机采集入口
+    // ==========================================================================
     if (config_.mode == "camera") {
         const std::string device = config_.camera_device.empty() ? "/dev/video14" : config_.camera_device;
         const int requested_w = config_.camera_width > 0 ? config_.camera_width : 320;
         const int requested_h = config_.camera_height > 0 ? config_.camera_height : 320;
 #ifdef USE_RKMPI
+        // ---- RKMPI/VI 后端（硬件加速，推荐） ----
         if (is_rkmpi_camera_device(device)) {
             vi_device_ = 0;
             vi_pipe_ = vi_device_;
@@ -139,6 +183,12 @@ bool ImageSource::open()
                       << " request=" << requested_w << "x" << requested_h
                       << " format=NV12\n";
 
+            // ================================================================
+            // 第一步：启动 rkaiq（ISP 3A 引擎）
+            //   rkaiq 加载传感器的 IQ 校准文件（/etc/iqfiles/），运行 AWB
+            //   （自动白平衡）、AE（自动曝光）、CCM（色彩校正）算法。
+            //   这是画面色彩正确的关键——没有这步画面会严重偏色。
+            // ================================================================
             if (!config_.iq_dir.empty()) {
                 rk_aiq_static_info_t static_info;
                 std::memset(&static_info, 0, sizeof(static_info));
@@ -182,6 +232,12 @@ bool ImageSource::open()
                 std::cout << "RKAiq: disabled because iq_dir is empty\n";
             }
 
+            // ================================================================
+            // 第二步：初始化 Rockchip MPI 系统
+            //   SYS（系统模块）是整个 RKMPI 框架的基础，提供内存管理、
+            //   模块间通信等核心服务。
+            //   如果已被其他模块（如 Streamer）初始化，会返回 BUSY，正常。
+            // ================================================================
             RK_S32 ret = RK_MPI_SYS_Init();
             if (ret == RK_SUCCESS) {
                 rkmpi_sys_inited_ = true;
@@ -194,10 +250,30 @@ bool ImageSource::open()
                 return false;
             }
 
+            // ================================================================
+            // 第三步：初始化 VI 设备（硬件视频输入单元）
+            //
+            // VI 设备初始化顺序（必须严格执行）：
+            //   1. GetDevAttr → 获取当前设备属性
+            //      如果返回 NOT_CONFIG，说明还没配置过，需要 SetDevAttr。
+            //   2. GetDevIsEnable → 检查设备是否已使能
+            //      如果未使能，需要：
+            //        a. EnableDev → 使能设备
+            //        b. SetDevBindPipe → 将设备绑定到 pipe（管道）
+            //   3. SetChnAttr → 设置通道属性（分辨率、格式等）
+            //   4. EnableChn → 使能通道，开始接收帧
+            //
+            // 注意：dev=0, pipe=0, channel=0 是 RV1106 的默认配置。
+            // 如果有其他进程已经初始化了 VI（如 rkipc），GetDevIsEnable
+            // 会返回 SUCCESS，可以直接复用。
+            // ================================================================
+
+            // 3a. 获取/设置设备属性
             VI_DEV_ATTR_S dev_attr;
             std::memset(&dev_attr, 0, sizeof(dev_attr));
             ret = RK_MPI_VI_GetDevAttr(vi_device_, &dev_attr);
             if (ret == RK_ERR_VI_NOT_CONFIG) {
+                // 设备未配置，使用默认属性配置
                 ret = RK_MPI_VI_SetDevAttr(vi_device_, &dev_attr);
                 if (ret != RK_SUCCESS) {
                     std::cerr << "RKMPI/VI: RK_MPI_VI_SetDevAttr failed: 0x"
@@ -210,8 +286,10 @@ bool ImageSource::open()
                 return false;
             }
 
+            // 3b. 使能设备 + 绑定 pipe
             ret = RK_MPI_VI_GetDevIsEnable(vi_device_);
             if (ret != RK_SUCCESS) {
+                // 设备未使能，按顺序使能并绑定 pipe
                 ret = RK_MPI_VI_EnableDev(vi_device_);
                 if (ret != RK_SUCCESS) {
                     std::cerr << "RKMPI/VI: RK_MPI_VI_EnableDev failed: 0x"
@@ -220,6 +298,7 @@ bool ImageSource::open()
                 }
                 rkmpi_vi_dev_enabled_ = true;
 
+                // 将 video device 0 绑定到 pipe 0
                 VI_DEV_BIND_PIPE_S bind_pipe;
                 std::memset(&bind_pipe, 0, sizeof(bind_pipe));
                 bind_pipe.u32Num = 1;
@@ -234,15 +313,31 @@ bool ImageSource::open()
                 std::cout << "RKMPI/VI: dev already enabled, reuse dev=" << vi_device_ << '\n';
             }
 
+            // ================================================================
+            // 第四步：配置并使能 VI 通道
+            //
+            // VI_CHN_ATTR_S 关键字段：
+            //   stIspOpt.u32BufCount = 3    → 3 个缓冲区轮流使用
+            //   enMemoryType = DMABUF       → 用 DMA 缓冲区（零拷贝关键）
+            //   stMaxSize                   → ISP 最大输出分辨率
+            //   stSize                      → 实际请求的分辨率
+            //   enPixelFormat = YUV420SP    → NV12 格式
+            //   u32Depth = 1                → 队列深度（=1 时 GetChnFrame
+            //                                  不会累积队列，每帧都要 Get）
+            //
+            // DMABUF 模式：VI 直接将 ISP 输出的帧共享给 VENC，
+            // 不经过 CPU 内存拷贝，延迟和带宽都最优。
+            // ================================================================
             VI_CHN_ATTR_S attr;
             std::memset(&attr, 0, sizeof(attr));
             attr.stIspOpt.u32BufCount = 3;
             attr.stIspOpt.enMemoryType = VI_V4L2_MEMORY_TYPE_DMABUF;
             attr.stIspOpt.stMaxSize.u32Width = static_cast<RK_U32>(requested_w);
             attr.stIspOpt.stMaxSize.u32Height = static_cast<RK_U32>(requested_h);
+            // 实际输出分辨率（可小于 stMaxSize，ISP 会缩放）
             attr.stSize.u32Width = static_cast<RK_U32>(requested_w);
             attr.stSize.u32Height = static_cast<RK_U32>(requested_h);
-            attr.enPixelFormat = RK_FMT_YUV420SP;
+            attr.enPixelFormat = RK_FMT_YUV420SP;   // NV12
             attr.enCompressMode = COMPRESS_MODE_NONE;
             attr.u32Depth = 1;
 
@@ -389,9 +484,17 @@ bool ImageSource::read(ImageFrame& frame, bool need_rgb)
         return true;
     }
 
+    // ==========================================================================
+    // 相机帧读取
+    // ==========================================================================
     if (config_.mode == "camera") {
 #ifdef USE_RKMPI
+        // ---- RKMPI/VI 后端读取帧 ----
         if (use_rkmpi_vi_) {
+            // 从 VI 通道获取一帧
+            // VI_GetChnFrame 返回的是 DMABUF 句柄，不拷贝数据。
+            // 需要用完后调用 VI_ReleaseChnFrame 释放。
+            // 最后一个参数 2000 = 超时时间（毫秒）。
             VIDEO_FRAME_INFO_S vi_frame;
             std::memset(&vi_frame, 0, sizeof(vi_frame));
             const RK_S32 ret = RK_MPI_VI_GetChnFrame(vi_pipe_, vi_channel_, &vi_frame, 2000);
@@ -439,11 +542,24 @@ bool ImageSource::read(ImageFrame& frame, bool need_rgb)
             frame.native_vi_channel = vi_channel_;
 #endif
 
+            // ================================================================
+            // 拷贝 NV12 数据（给 NPU 检测和 HUD 叠加用）
+            //
+            // 这里做一次 CPU 拷贝，原因：
+            //   1. NPU 推理需要在 CPU 可访问的内存中处理帧
+            //   2. HUD 画框需要修改帧数据，不能改 VI 的 DMABUF
+            //   3. 拷贝后 VI 帧（video_frame）仍保持原始状态，
+            //      可以直接送 VENC（零拷贝推流）
+            //
+            // 注意 src_uv 的偏移用 src_vir_height（不是 height），
+            // 因为 VI 帧的 UV 平面按 vir_height 对齐。
+            // ================================================================
             const size_t nv12_len = static_cast<size_t>(camera_stride_) * camera_height_ * 3 / 2;
             frame.nv12.resize(nv12_len);
             uint8_t* dst_y = frame.nv12.data();
             uint8_t* dst_uv = frame.nv12.data() + static_cast<size_t>(camera_stride_) * camera_height_;
             const uint8_t* src_y = src_base;
+            // VI 帧的 UV 平面偏移：按 vir_height（不是 height）对齐
             const uint8_t* src_uv = src_base + static_cast<size_t>(src_stride) * src_vir_height;
             for (int y = 0; y < camera_height_; ++y) {
                 std::memcpy(dst_y + static_cast<size_t>(y) * camera_stride_,

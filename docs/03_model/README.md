@@ -51,7 +51,7 @@ RKNN 模型
 
 ## 当前 M3 判定
 
-当前目标先稳定完成 `person` 检测。现用模型是 COCO 80 类 YOLOv8n，`person` 对应 COCO class 0。
+当前 COCO person 检测已通过板端验证，后续需要换 face/head 专用模型才能稳定检测人脸。现用模型是 COCO 80 类 YOLOv8n，`person` 对应 COCO class 0。
 
 注意事项：
 

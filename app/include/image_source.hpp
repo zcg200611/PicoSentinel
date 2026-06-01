@@ -1,3 +1,18 @@
+// ============================================================================
+// image_source.hpp — 图像采集模块头文件
+//
+// 定义了：
+//   ImageFrame  — 单帧数据结构（NV12 + RGB + 原生 VI 帧句柄）
+//   ImageSource — 相机/图片采集类
+//   draw_rect_nv12 / draw_text_nv12 — HUD 叠加工具函数
+//
+// ImageFrame 支持三种数据载体：
+//   1. nv12 — CPU 可访问的 NV12 拷贝（用于检测输入 + HUD 叠加）
+//   2. rgb  — NV12→RGB 转换结果（用于需要 RGB 输入的检测模型）
+//   3. native_video_frame — VI 原生帧句柄（用于直接送 VENC 编码）
+//      这个句柄在 release() 时释放回 VI 驱动。
+// ============================================================================
+
 #pragma once
 
 #include "config.hpp"
@@ -12,21 +27,22 @@
 #endif
 
 struct ImageFrame {
-    std::string source;
-    int width = 0;
-    int height = 0;
-    int stride = 0;
-    uint32_t sequence = 0;
-    size_t bytes_used = 0;
-    std::vector<uint8_t> rgb;
+    std::string source;       // 来源标识（设备名或文件路径）
+    int width = 0;            // 图像宽度（像素）
+    int height = 0;           // 图像高度（像素）
+    int stride = 0;           // 行跨度（字节），可能 > width
+    uint32_t sequence = 0;    // 帧序号（来自硬件或软件计数器）
+    size_t bytes_used = 0;    // 有效数据大小
+    std::vector<uint8_t> rgb; // RGB 数据（用于检测输入）
     // NV12 原始数据（用于推流编码，避免 RGB→NV12 二次转换开销）
     std::vector<uint8_t> nv12;
-    size_t nv12_size = 0;
+    size_t nv12_size = 0;     // NV12 数据大小
 #ifdef USE_RKMPI
+    // VI 原生帧句柄（零拷贝推流用）
     bool has_native_video_frame = false;
-    VIDEO_FRAME_INFO_S native_video_frame{};
-    int native_vi_pipe = 0;
-    int native_vi_channel = 0;
+    VIDEO_FRAME_INFO_S native_video_frame{}; // VI 帧（含 DMABUF）
+    int native_vi_pipe = 0;    // VI pipe 编号
+    int native_vi_channel = 0; // VI channel 编号
 #endif
 
     bool has_rgb() const { return !rgb.empty() && width > 0 && height > 0; }

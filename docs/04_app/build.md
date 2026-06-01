@@ -30,18 +30,37 @@ Windows 上需要额外安装一种 C++ 编译环境，例如：
 
 ## 板端交叉编译
 
-真正部署到 Luckfox Pico Ultra W 时，需要使用 Luckfox SDK 提供的 RV1106 交叉编译工具链。
-
-后续拿到 SDK 后，可以补充 toolchain 文件，例如：
+当前已稳定使用的编译方式：
 
 ```sh
-cp toolchains/rv1106.cmake.example toolchains/rv1106.cmake
-# 修改 toolchains/rv1106.cmake 或设置 RV1106_TOOLCHAIN_ROOT
+# 设置工具链路径（按实际 SDK 路径）
+export RV1106_TOOLCHAIN_ROOT=/home/e1525/luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf
+
+# 配置并编译
+cmake -S app -B app/build-rv1106 -DCMAKE_TOOLCHAIN_FILE=toolchains/rv1106.cmake
+cmake --build app/build-rv1106
+```
+
+一键脚本：
+
+```sh
 sh scripts/host/build_rv1106.sh
 ```
 
-## 当前状态
+## CMake 编译说明
 
-当前源码只是最小骨架，RKNN、GPIO、MQTT、音频播放还没有接真实库。
+当前 CMake 会根据编译器前缀自动判断是否启用 RKNN/RKMPI/rkaiq：
+- 交叉编译（arm-rockchip830-linux-* 前缀）→ `USE_RKNN USE_RKMPI` 启用，链接 `librknnmrt.so`、`librkaiq.so`、`librockit.so` 等
+- 本机编译（x86_64）→ 仅编译测试骨架，不链接 RKMPI/RKNN 库
 
-本轮在当前 Windows 共享目录中尝试过 CMake 配置，但系统没有可用的 C++ 编译器，CMake 默认选择 `NMake Makefiles` 后提示找不到 `nmake`。请在已经安装编译器的 Linux 虚拟机或 Luckfox SDK 环境中执行上面的构建命令。
+## 跨平台依赖
+
+| 依赖 | Host (x86_64) | RV1106 交叉编译 |
+| --- | --- | --- |
+| RKNN | ❌ 头文件存在，不链接实际库 | ✅ librknnmrt.so |
+| RKMPI/Rockit | ❌ | ✅ librockit.so |
+| rkaiq | ❌ | ✅ librkaiq.so |
+| MPP (VENC) | ❌ | ✅ librockchip_mpp.so |
+| RGA | ❌ | ✅ librga.so |
+| libjpeg | ✅ 系统库 | ✅ 系统库 |
+| librtsp | ❌ | ✅ third_party/rtsp/lib/librtsp.a |

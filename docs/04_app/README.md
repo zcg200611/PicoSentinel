@@ -32,7 +32,7 @@
 - `mqtt_alarm.*`：MQTT 上报。
 - `audio_alarm.*`：后期喇叭播放。
 
-## 当前 APP 流程
+## 当前 APP 流程（摄像头 + 推流模式）
 
 ```text
 main.cpp
@@ -40,25 +40,30 @@ main.cpp
   创建 SecurityTerminalApp
     ↓
 runtime.cpp
-  根据 input.mode 分发 image/camera
-    ↓
-image_source.cpp
-  打开输入源并输出 ImageFrame
-    ↓
-detector.cpp
-  当前为 RKNN 占位，后续接真实推理
-    ↓
-alarm.cpp
-  根据检测结果触发保存图片、GPIO、MQTT、音频占位接口
+  初始化 Detector → ImageSource → Streamer
+    主循环：
+      1. source.read()    → 获取一帧（VI/V4L2）
+      2. detector.detect() → NPU 推理（间隔执行）
+      3. alarm.handle()    → 告警处理
+      4. streamer.push()   → RTSP 推流
+          ├─ 直通路径: VI 原生帧 → VENC（零拷贝）
+          └─ fallback: NV12 copy → 画框/HUD → VENC
 ```
 
-## 当前占位和后续实现
+## 当前模块状态
 
 | 模块 | 当前状态 | 下一步 |
 | --- | --- | --- |
-| 图片输入 | 已通过 stb_image.h 实现 RGB 加载（无 OpenCV 依赖），bilinear resize + letterbox + NCHW 归一化 | 可选：板端 RGA 硬件加速 resize |
-| 摄像头输入 | 只打印设备路径 | M4：确认 `/dev/video*`，接 V4L2 |
-| RKNN 检测 | ✅ 已完整实现：rknn_init 加载模型，preprocess + rknn_run + postprocess（bbox解码/NMS/坐标反算），区分 host/rv1106 编译 | 板端实测 person 检测效果 |
+| 图片输入 | ✅ stb_image 加载 | — |
+| 摄像头输入（V4L2） | ✅ /dev/video11 NV12 采集 | — |
+| 摄像头输入（VI） | ✅ rkaiq + RKMPI VI 硬件采集 | 当前使用中 |
+| rkaiq ISP 3A | ✅ AWB/AE/CCM 加载 SC3336 IQ | — |
+| RKNN 检测 | ✅ 完整推理：rknn_init → preprocess → rknn_run → postprocess | 板端实测调优 |
+| VENC H.264 编码 | ✅ gop=1 all-intra 硬件编码 | — |
+| RTSP 推流 | ✅ Rockchip librtsp 服务器 | 直通路径检测框叠加 |
+| MJPEG/HTTP | ✅ libjpeg NV12→JPEG 推流 | — |
+| 软件 WB 修正 | ✅ U/V 通道偏移修正（fallback 路径） | — |
+| HUD 显示 | ✅ FPS/DET/ALM/WB（fallback 路径叠加） | 直通路径叠加 |
 | 告警保存 | 打印保存路径 | 保存检测框标注图片 |
 | GPIO/MQTT/音频 | 预留接口 | 板端验证后逐个接入 |
 

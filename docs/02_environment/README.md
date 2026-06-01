@@ -4,15 +4,30 @@
 
 ## PC 端环境
 
-建议使用 Linux 主机或 WSL2 进行交叉编译和模型转换。
+当前构建环境已稳定，建议后续记录 SDK 更新后的版本变化。
 
-需要记录：
+## PC 端环境（当前已验证）
 
-- 操作系统版本
-- Luckfox SDK 路径
-- 交叉编译工具链路径
-- RKNN Toolkit / RKNN Toolkit Lite 版本
-- OpenCV 版本
+- **操作系统**: Linux 6.8.0-x 虚拟机
+- **Luckfox SDK 路径**: `/home/e1525/luckfox-pico/`
+- **交叉编译工具链**: `/home/e1525/luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf`
+- **工具链前缀**: `arm-rockchip830-linux-uclibcgnueabihf-`
+- **CMake 工具链文件**: `toolchains/rv1106.cmake`（设置 `RV1106_TOOLCHAIN_ROOT`）
+- **RKNN SDK**: 1.6.0（`librknnmrt.so`，RV1106 专用运行时）
+- **Rockit SDK**: git-4720dc10a (2024-04-30)
+- **rkaiq 版本**: AIQ v5.0x5.0 (2024-2-18)
+- **ISP 驱动**: rkisp-vir0
+- **板端内核**: Linux 5.10.160
+
+## 关键第三方库位置
+
+| 库 | 板端路径 | 说明 |
+| --- | --- | --- |
+| `librknnmrt.so` | `/oem/usr/lib/` | RV1106 NPU 运行时 |
+| `librkaiq.so` | `/oem/usr/lib/` | ISP 3A 算法库 |
+| `librockit.so` | `/oem/usr/lib/` | Rockchip MPI 框架 |
+| `librtsp.a` | `third_party/rtsp/lib/` | RTSP 服务器静态库 |
+| IQ 校准文件 | `/etc/iqfiles/sc3336_*.json` | SC3336 传感器校准 |
 
 ## Luckfox SDK 是什么
 

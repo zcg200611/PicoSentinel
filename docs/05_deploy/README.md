@@ -1,68 +1,66 @@
 # 部署说明
 
-本目录记录如何把程序部署到 Luckfox Pico Ultra W。
-
-## 初期部署方式
-
-推荐先用 `scp` 或 U 盘复制文件到板子上，确认能手动运行后，再做自启动。
-
-示例路径：
+## 当前部署结构
 
 ```text
 /opt/luckfox-ai-security/
-├── bin/
-├── models/
+├── security-terminal          # 主程序（当前使用 scp 手动更新）
+├── lib/                       # 动态库
+│   ├── librknnmrt.so          # NPU 运行时
+│   ├── librockit.so           # Rockchip MPI 框架
+│   ├── librga.so              # RGA 硬件加速库
+│   └── librockchip_mpp.so     # MPP 媒体处理库
 ├── config/
-├── test_images/
-└── logs/
+│   └── security-terminal.ini  # 配置文件
+├── models/
+│   ├── security_detect.rknn   # RKNN 模型
+│   └── security_labels.txt    # 标签文件
+├── test_images/               # 测试图片
+└── logs/                      # 运行日志
 ```
 
-## 推荐部署内容
+注意 `librkaiq.so` 和 `librknnmrt.so` 也位于 `/oem/usr/lib/`（系统自带），运行前需要设置 `LD_LIBRARY_PATH` 包含 `/oem/usr/lib`。
 
-```text
-/opt/luckfox-ai-security/bin/security-terminal
-/opt/luckfox-ai-security/config/security-terminal.ini
-/opt/luckfox-ai-security/models/security_detect.rknn
-/opt/luckfox-ai-security/models/security_labels.txt
-/opt/luckfox-ai-security/logs/
+## 手动部署命令
+
+```sh
+# 上传新编译的 binary
+scp app/build-rv1106/security-terminal root@172.32.0.93:/opt/luckfox-ai-security/
+
+# 上传配置文件
+scp config/app/security-terminal.ini root@172.32.0.93:/opt/luckfox-ai-security/config/
 ```
 
-当前部署脚本会复制 binary、配置、RKNN 模型、标签文件和测试图片：
+## 板端运行
+
+```sh
+# 先杀掉旧进程
+killall -9 security-terminal
+
+# 设置摄像头曝光/增益（优化亮度）
+v4l2-ctl -d /dev/v4l-subdev2 -c exposure=800 -c analogue_gain=1000
+
+# 运行（必须设置 LD_LIBRARY_PATH 包含 /oem/usr/lib，否则找不到 librkaiq.so）
+export LD_LIBRARY_PATH=/opt/luckfox-ai-security/lib:/oem/usr/lib
+/opt/luckfox-ai-security/security-terminal /opt/luckfox-ai-security/config/security-terminal.ini
+```
+
+## RTSP 推流地址
+
+```
+rtsp://172.32.0.93:8554/live/0
+```
+
+VLC 打开此地址即可查看实时画面。
+
+## 部署脚本
 
 ```sh
 sh scripts/deploy/deploy_to_board.sh
 ```
 
-板子未配置免密时，`ssh/scp` 会提示输入 root 密码。
+脚本会复制 binary、配置、模型、标签文件和测试图片。板子使用密码 `luckfox`。
 
-初期先手动运行：
+## 自启动
 
-```sh
-LD_LIBRARY_PATH=/opt/luckfox-ai-security/lib:$LD_LIBRARY_PATH \
-  /opt/luckfox-ai-security/bin/security-terminal \
-  /opt/luckfox-ai-security/config/security-terminal.ini
-```
-
-如果出现下面错误，先检查标签文件是否真的在板端：
-
-```text
-failed to load labels: /opt/luckfox-ai-security/models/security_labels.txt
-```
-
-检查命令：
-
-```sh
-ls -l /opt/luckfox-ai-security/models/
-cat /opt/luckfox-ai-security/models/security_labels.txt
-```
-
-确认能手动运行后，再启用自启动服务。
-
-## 自启动方式
-
-当前板端系统是 `init.d`，后续优先补 `/etc/init.d/luckfox-ai-security`。
-
-## 后续可选方式
-
-- 打包进 rootfs overlay
-- 集成进 Luckfox SDK 构建流程
+当前未配置开机自启动。后续补 `/etc/init.d/luckfox-ai-security`。

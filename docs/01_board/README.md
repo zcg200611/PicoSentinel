@@ -30,38 +30,43 @@
 
 ## 摄像头节点
 
-板端当前可见节点：
+板端当前可见节点（通过 media-ctl -d /dev/media1 -p 查看完整拓扑）：
+
+| 节点 | 用途 |
+| --- | --- |
+| `/dev/video11` | rkisp_mainpath — ISP 主路径输出 NV12（当前使用） |
+| `/dev/video14` | rkisp_mainpath_4x4sampling — 降采样路径 |
+| `/dev/v4l-subdev2` | SC3336 传感器控制（exposure/gain） |
+| `/dev/v4l-subdev3` | rkisp-isp-subdev — ISP 子设备 |
+| `/dev/video19` | rkisp-statistics — ISP 3A 统计数据 |
+| `/dev/video20` | rkisp-input-params — ISP 3A 参数输入 |
+| `/dev/video0` | rkcif-mipi-lvds — Bayer RAW 直出 |
+
+当前使用 **RKMPI/VI 后端**（`camera_device = rkmpi`），不走 V4L2 节点。
+
+## ISP 管线拓扑
 
 ```text
-/dev/video0
-/dev/video1
-/dev/video2
-/dev/video4
-/dev/video5
-/dev/video6
-/dev/video9
-/dev/video10
-/dev/video13
-/dev/video14
-/dev/video15
-/dev/video18
-/dev/video19
+SC3336 sensor (SBGGR10_1X10/2304x1296)
+  → rkcif-mipi-lvds → rkisp-isp-subdev
+      → rkisp_mainpath (/dev/video11, NV12)
+      → rkisp_mainpath_4x4sampling (/dev/video14)
+      → rkisp-statistics (/dev/video19, 给 rkaiq 3A)
+      → rkisp-input-params (/dev/video20, 从 rkaiq 写入)
 ```
 
-`/dev/video0` 当前枚举结果为 `Video Capture Multiplanar`，支持 Bayer RAW / 灰度格式：
+## rkaiq ISP 3A
 
-```text
-RG10 / BA10 / GB10 / BG10 / Y10
-64x64 - 2304x1296, step 8/8
-```
+程序启动时通过 `rk_aiq_uapi2_sysctl_init/prepare/start` 初始化 ISP 3A：
+- AWB 自动白平衡（消除偏色）
+- AE 自动曝光（适配环境亮度）
+- CCM 色彩校正矩阵（校准传感器色彩）
+- IQ 文件：`/etc/iqfiles/sc3336_CMK-OT2119-PC1_30IRC-F16.json`
 
-这说明 M4 摄像头输入不能直接按普通 RGB/YUYV 摄像头读取。需要优先参考 Luckfox SDK media 示例，走 VI/ISP 链路拿到可推理的 RGB/NV12 帧。
+## I2C 设备
 
-优先参考路径：
-
-```text
-~/luckfox-pico/media/samples/example/vi/sample_vi.c
-~/luckfox-pico/media/samples/example/common/sample_comm_vi.c
-~/luckfox-pico/media/samples/example/common/isp3.x/sample_comm_isp.c
-~/luckfox-pico/media/isp/release_camera_engine_rkaiq_rv1106_arm-rockchip830-linux-uclibcgnueabihf/rkisp_demo/
-```
+| 设备 | 总线 | 地址 | 用途 |
+| --- | --- | --- | --- |
+| SC3336 | i2c-4 | 0x30 | 图像传感器 |
+| mis5001 | i2c-4 | 0x31 | 音频/电源管理 |
+| gt911 | i2c-3 | 0x14 | 触摸（未使用） |

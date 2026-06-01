@@ -1,3 +1,26 @@
+// ============================================================================
+// runtime.cpp — 主运行循环
+//
+// 本文件实现 SecurityTerminalApp 的主循环逻辑，串联整个 AI 检测 +
+// 视频推流流程。每帧的处理顺序：
+//
+//   1. source.read() → 从相机获取一帧（VI 或 V4L2）
+//   2. detector.detect() → NPU 推理（每隔 detect_interval 帧执行一次）
+//   3. alarm.handle_event() → 告警处理（GPIO/保存图片）
+//   4. streamer.push() → 推流到 RTSP 客户端
+//        推流路径分两种：
+//          a. 直通路径：VI 原生帧 → VENC（无 HUD，零拷贝，高性能）
+//          b. 拷贝路径：NV12 copy → 画 HUD 框 → VENC（有 HUD，CPU 拷贝）
+//
+// 循环控制：
+//   - SIGINT/SIGTERM 信号终止
+//   - camera_max_frames 控制最大循环次数（0=无限）
+//   - detect_interval_frames 控制推理频率（每 N 帧一次）
+//
+// FPS 计算：
+//   从循环开始计时，用 processed_frames / elapsed_seconds 计算。
+// ============================================================================
+
 #include "runtime.hpp"
 
 #include "alarm.hpp"
@@ -154,6 +177,7 @@ int SecurityTerminalApp::run_camera_mode()
         const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
         if (run_detection && !detections.empty()) {
             ++alarm_frames;
+            // 打印检测结果（每帧的检测框坐标、置信度、类别）
             std::cout << "frame " << frame_index << ": detections="
                       << detections.size() << " seq=" << frame.sequence << '\n';
             for (const auto& det : detections) {
@@ -161,20 +185,42 @@ int SecurityTerminalApp::run_camera_mode()
                           << " box=(" << det.x << "," << det.y
                           << " " << det.width << "x" << det.height << ")\n";
             }
+            // 触发告警（GPIO 输出 + 保存图片）
             alarm.handle_event(frame.source, detections);
 
         }
 
+        // ====================================================================
+        // 推流到 RTSP 客户端
+        //
+        // 有两种推流路径，根据是否有原生 VI 帧自动选择：
+        //
+        // 路径 A：直通路径（当前选择）
+        //   条件：frame.has_native_video_frame == true
+        //   流程：VI 原生 VIDEO_FRAME_INFO_S → RK_MPI_VENC_SendFrame → RTSP
+        //   特点：零 CPU 拷贝，无 HUD 叠加，低延迟，ISP 色彩原样传输
+        //
+        // 路径 B：拷贝 + HUD 路径
+        //   条件：路径 A 不满足
+        //   流程：NV12 copy → draw_rect（画框）→ draw_text（HUD）→
+        //         push_frame_rkmpi（MMZ+WB）→ VENC → RTSP
+        //   特点：有 CPU 拷贝，有 HUD 叠加，有软件 WB 修正
+        //
+        // 当 VI 路径可用时，优先走路径 A。后续可以扩展在 VI 路径上
+        // 叠加 HUD（需要 RGA 或 VPSS 硬件叠加模块）。
+        // ====================================================================
         if (streamer.is_running() && frame.has_nv12()) {
 #ifdef USE_RKMPI
             if (frame.has_native_video_frame &&
                 (config_.stream.backend == "rtsp" ||
                  config_.stream.backend == "rkmpi" ||
                  config_.stream.backend == "venc")) {
+                // ---- 路径 A：VI 原生帧直送 VENC ----
                 streamer.push_video_frame(frame.native_video_frame);
             } else
 #endif
             {
+            // ---- 路径 B：拷贝路径 + HUD 叠加 ----
             for (const auto& det : last_detections) {
                 draw_rect_nv12(frame.nv12.data(), frame.width, frame.height, frame.stride,
                                det.x, det.y, det.width, det.height, 255, 2);
