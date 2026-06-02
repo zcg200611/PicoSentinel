@@ -145,6 +145,12 @@ XCamReturn rkaiq_metadata_callback(rk_aiq_metas_t* meta)
 
 } // namespace
 
+void convert_nv12_to_rgb(const uint8_t* nv12, int width, int height, int stride, int uv_stride,
+                         std::vector<uint8_t>& rgb)
+{
+    nv12_to_rgb(nv12, width, height, stride, uv_stride, rgb);
+}
+
 ImageSource::ImageSource(InputConfig config)
     : config_(std::move(config))
 {
@@ -171,6 +177,7 @@ bool ImageSource::open()
         const std::string device = config_.camera_device.empty() ? "/dev/video14" : config_.camera_device;
         const int requested_w = config_.camera_width > 0 ? config_.camera_width : 320;
         const int requested_h = config_.camera_height > 0 ? config_.camera_height : 320;
+        const int requested_fps = config_.camera_fps > 0 ? config_.camera_fps : -1;
 #ifdef USE_RKMPI
         // ---- RKMPI/VI 后端（硬件加速，推荐） ----
         if (is_rkmpi_camera_device(device)) {
@@ -181,6 +188,7 @@ bool ImageSource::open()
                       << " pipe=" << vi_pipe_
                       << " channel=" << vi_channel_
                       << " request=" << requested_w << "x" << requested_h
+                      << " fps=" << requested_fps
                       << " format=NV12\n";
 
             // ================================================================
@@ -339,6 +347,8 @@ bool ImageSource::open()
             attr.stSize.u32Height = static_cast<RK_U32>(requested_h);
             attr.enPixelFormat = RK_FMT_YUV420SP;   // NV12
             attr.enCompressMode = COMPRESS_MODE_NONE;
+            attr.stFrameRate.s32SrcFrameRate = requested_fps;
+            attr.stFrameRate.s32DstFrameRate = requested_fps;
             attr.u32Depth = 1;
 
             ret = RK_MPI_VI_SetChnAttr(vi_pipe_, vi_channel_, &attr);
@@ -468,7 +478,7 @@ bool ImageSource::open()
     return false;
 }
 
-bool ImageSource::read(ImageFrame& frame, bool need_rgb)
+bool ImageSource::read(ImageFrame& frame, bool need_cpu_frame)
 {
     if (!opened_) {
         return false;
@@ -542,40 +552,26 @@ bool ImageSource::read(ImageFrame& frame, bool need_rgb)
             frame.native_vi_channel = vi_channel_;
 #endif
 
-            // ================================================================
-            // 拷贝 NV12 数据（给 NPU 检测和 HUD 叠加用）
-            //
-            // 这里做一次 CPU 拷贝，原因：
-            //   1. NPU 推理需要在 CPU 可访问的内存中处理帧
-            //   2. HUD 画框需要修改帧数据，不能改 VI 的 DMABUF
-            //   3. 拷贝后 VI 帧（video_frame）仍保持原始状态，
-            //      可以直接送 VENC（零拷贝推流）
-            //
-            // 注意 src_uv 的偏移用 src_vir_height（不是 height），
-            // 因为 VI 帧的 UV 平面按 vir_height 对齐。
-            // ================================================================
-            const size_t nv12_len = static_cast<size_t>(camera_stride_) * camera_height_ * 3 / 2;
-            frame.nv12.resize(nv12_len);
-            uint8_t* dst_y = frame.nv12.data();
-            uint8_t* dst_uv = frame.nv12.data() + static_cast<size_t>(camera_stride_) * camera_height_;
-            const uint8_t* src_y = src_base;
-            // VI 帧的 UV 平面偏移：按 vir_height（不是 height）对齐
-            const uint8_t* src_uv = src_base + static_cast<size_t>(src_stride) * src_vir_height;
-            for (int y = 0; y < camera_height_; ++y) {
-                std::memcpy(dst_y + static_cast<size_t>(y) * camera_stride_,
-                            src_y + static_cast<size_t>(y) * src_stride,
-                            static_cast<size_t>(camera_width_));
-            }
-            for (int y = 0; y < camera_height_ / 2; ++y) {
-                std::memcpy(dst_uv + static_cast<size_t>(y) * camera_stride_,
-                            src_uv + static_cast<size_t>(y) * src_stride,
-                            static_cast<size_t>(camera_width_));
-            }
-            frame.nv12_size = nv12_len;
-
-            if (need_rgb) {
-                nv12_to_rgb(frame.nv12.data(), camera_width_, camera_height_,
-                            camera_stride_, camera_stride_, frame.rgb);
+            if (need_cpu_frame) {
+                // 推理帧才拷贝 NV12 到 CPU 内存。非推理帧走 VI 原生帧直通，
+                // 避免每帧 Y/UV memcpy 影响 30fps 推流。
+                const size_t nv12_len = static_cast<size_t>(camera_stride_) * camera_height_ * 3 / 2;
+                frame.nv12.resize(nv12_len);
+                uint8_t* dst_y = frame.nv12.data();
+                uint8_t* dst_uv = frame.nv12.data() + static_cast<size_t>(camera_stride_) * camera_height_;
+                const uint8_t* src_y = src_base;
+                const uint8_t* src_uv = src_base + static_cast<size_t>(src_stride) * src_vir_height;
+                for (int y = 0; y < camera_height_; ++y) {
+                    std::memcpy(dst_y + static_cast<size_t>(y) * camera_stride_,
+                                src_y + static_cast<size_t>(y) * src_stride,
+                                static_cast<size_t>(camera_width_));
+                }
+                for (int y = 0; y < camera_height_ / 2; ++y) {
+                    std::memcpy(dst_uv + static_cast<size_t>(y) * camera_stride_,
+                                src_uv + static_cast<size_t>(y) * src_stride,
+                                static_cast<size_t>(camera_width_));
+                }
+                frame.nv12_size = nv12_len;
             }
 
             if (frames_read_ == 0) {
@@ -644,10 +640,6 @@ bool ImageSource::read(ImageFrame& frame, bool need_rgb)
         const uint8_t* nv12_src = static_cast<const uint8_t*>(camera_buffers_[buf.index].start);
         std::memcpy(frame.nv12.data(), nv12_src, nv12_len);
         frame.nv12_size = nv12_len;
-
-        if (need_rgb) {
-            nv12_to_rgb(nv12_src, camera_width_, camera_height_, camera_stride_, camera_stride_, frame.rgb);
-        }
 
         if (frames_read_ == 0) {
             std::cout << "camera frame: " << camera_width_ << "x" << camera_height_

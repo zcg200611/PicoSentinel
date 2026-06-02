@@ -63,7 +63,16 @@ find "$LUCKFOX_SDK_ROOT" -name '*g++' | grep -E 'rv1106|rockchip|uclibc|gnueabi'
 
 ## 板端环境
 
-需要记录：
+当前板端运行链路已验证：
+
+- 输入：RKMPI/VI，`576x324@30fps`，NV12。
+- ISP：rkaiq 加载 `/etc/iqfiles` 中的 SC3336 IQ 文件。
+- 推流：RKMPI/VENC H.264 + Rockchip librtsp，VLC 地址 `rtsp://172.32.0.93:8554/live/0`。
+- 推理：RKNN Runtime 1.6.0，后台异步执行 `NV12→RGB → RKNN`。
+- 叠加：每帧绘制 `FPS/DET/ALM` HUD 和检测框。
+- 当前检测目标：COCO `person`，`fire` 需要自定义模型后接入。
+
+后续继续记录：
 
 - 固件版本
 - 内核版本

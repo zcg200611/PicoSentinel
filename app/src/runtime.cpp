@@ -5,11 +5,11 @@
 // 视频推流流程。每帧的处理顺序：
 //
 //   1. source.read() → 从相机获取一帧（VI 或 V4L2）
-//   2. detector.detect() → NPU 推理（每隔 detect_interval 帧执行一次）
-//   3. alarm.handle_event() → 告警处理（GPIO/保存图片）
+//   2. detector.detect() → 后台 NPU 推理（主循环不等待）
+//   3. alarm.handle_event() → 推理完成后触发告警（GPIO/保存图片）
 //   4. streamer.push() → 推流到 RTSP 客户端
 //        推流路径分两种：
-//          a. 直通路径：VI 原生帧 → VENC（无 HUD，零拷贝，高性能）
+//          a. 直通路径：VI 原生帧 → Y 平面叠加 → VENC
 //          b. 拷贝路径：NV12 copy → 画 HUD 框 → VENC（有 HUD，CPU 拷贝）
 //
 // 循环控制：
@@ -30,20 +30,157 @@
 
 #include <chrono>
 #include <csignal>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <thread>
 #include <utility>
 
+#ifdef USE_RKMPI
+#include "rk_mpi_mb.h"
+#include "rk_mpi_sys.h"
+#endif
+
 namespace {
 
 volatile std::sig_atomic_t g_stop_requested = 0;
+
+struct AsyncDetectionResult {
+    int frame_index = 0;
+    uint32_t sequence = 0;
+    std::string source;
+    double infer_ms = 0.0;
+    std::vector<Detection> detections;
+};
 
 void request_stop(int)
 {
     g_stop_requested = 1;
 }
+
+bool is_detection_ready(std::future<AsyncDetectionResult>& pending_detection)
+{
+    return pending_detection.valid() &&
+        pending_detection.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+}
+
+AsyncDetectionResult run_detection_task(Detector& detector,
+                                        std::vector<uint8_t> nv12,
+                                        int width,
+                                        int height,
+                                        int stride,
+                                        int frame_index,
+                                        uint32_t sequence,
+                                        std::string source)
+{
+    AsyncDetectionResult result;
+    result.frame_index = frame_index;
+    result.sequence = sequence;
+    result.source = std::move(source);
+
+    const auto infer_start = std::chrono::steady_clock::now();
+    std::vector<uint8_t> rgb;
+    convert_nv12_to_rgb(nv12.data(), width, height, stride, stride, rgb);
+    result.detections = detector.detect_rgb(rgb.data(), width, height);
+    const auto infer_end = std::chrono::steady_clock::now();
+    result.infer_ms = std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
+    return result;
+}
+
+void consume_detection_result(const AsyncDetectionResult& result,
+                              std::vector<Detection>& last_detections,
+                              int& detected_frames,
+                              int& alarm_frames,
+                              double& last_infer_ms,
+                              AlarmManager& alarm)
+{
+    last_detections = result.detections;
+    last_infer_ms = result.infer_ms;
+    ++detected_frames;
+
+    if (result.detections.empty()) {
+        return;
+    }
+
+    ++alarm_frames;
+    std::cout << "frame " << result.frame_index << ": detections="
+              << result.detections.size() << " seq=" << result.sequence
+              << " infer_ms=" << std::fixed << std::setprecision(2)
+              << result.infer_ms << '\n';
+    for (const auto& det : result.detections) {
+        std::cout << "  " << det.label << " score=" << det.score
+                  << " box=(" << det.x << "," << det.y
+                  << " " << det.width << "x" << det.height << ")\n";
+    }
+    alarm.handle_event(result.source, result.detections);
+}
+
+std::string build_hud_text(double fps, size_t detection_count, int alarm_frames, bool show_wb)
+{
+    std::ostringstream hud;
+    hud << std::fixed << std::setprecision(1)
+        << "FPS:" << fps
+        << " DET:" << detection_count
+        << " ALM:" << alarm_frames;
+    if (show_wb) {
+        hud << " WB";
+    }
+    return hud.str();
+}
+
+void draw_inference_overlay(uint8_t* nv12, int width, int height, int stride,
+                            const std::vector<Detection>& detections,
+                            const std::string& hud)
+{
+    if (!nv12 || width <= 0 || height <= 0 || stride <= 0) {
+        return;
+    }
+
+    for (const auto& det : detections) {
+        draw_rect_nv12(nv12, width, height, stride,
+                       det.x, det.y, det.width, det.height, 255, 2);
+    }
+    draw_text_nv12(nv12, width, height, stride, 8, 8, hud, 235, 2);
+}
+
+#ifdef USE_RKMPI
+bool draw_native_inference_overlay(ImageFrame& frame,
+                                   const std::vector<Detection>& detections,
+                                   const std::string& hud)
+{
+    if (!frame.has_native_video_frame) {
+        return false;
+    }
+
+    VIDEO_FRAME_S& video = frame.native_video_frame.stVFrame;
+    uint8_t* nv12 = video.pMbBlk
+        ? static_cast<uint8_t*>(RK_MPI_MB_Handle2VirAddr(video.pMbBlk))
+        : static_cast<uint8_t*>(video.pVirAddr[0]);
+    const int width = static_cast<int>(video.u32Width);
+    const int height = static_cast<int>(video.u32Height);
+    const int stride = video.u32VirWidth > 0
+        ? static_cast<int>(video.u32VirWidth)
+        : width;
+    if (!nv12 || width <= 0 || height <= 0 || stride <= 0) {
+        return false;
+    }
+
+    draw_inference_overlay(nv12, width, height, stride, detections, hud);
+    if (video.pMbBlk) {
+        const RK_S32 flush_ret = RK_MPI_SYS_MmzFlushCache(video.pMbBlk, RK_FALSE);
+        if (flush_ret != RK_SUCCESS) {
+            static bool logged_flush_failure = false;
+            if (!logged_flush_failure) {
+                std::cerr << "RKMPI/VI overlay: RK_MPI_SYS_MmzFlushCache failed: 0x"
+                          << std::hex << flush_ret << std::dec << '\n';
+                logged_flush_failure = true;
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -110,6 +247,10 @@ int SecurityTerminalApp::run_camera_mode()
         ? config_.runtime.detect_interval_frames
         : 1;
     std::cout << "detect interval frames: " << detect_interval << '\n';
+    const int overlay_interval = config_.runtime.overlay_interval_frames > 0
+        ? config_.runtime.overlay_interval_frames
+        : 1;
+    std::cout << "overlay interval frames: " << overlay_interval << '\n';
 
     g_stop_requested = 0;
     std::signal(SIGINT, request_stop);
@@ -144,51 +285,57 @@ int SecurityTerminalApp::run_camera_mode()
     int processed_frames = 0;
     int detected_frames = 0;
     int alarm_frames = 0;
+    double last_infer_ms = 0.0;
+    double loop_fps = 0.0;
     std::vector<Detection> last_detections;
+    std::future<AsyncDetectionResult> pending_detection;
     const auto loop_start = std::chrono::steady_clock::now();
 
     for (int frame_index = 0;
          !g_stop_requested && (max_frames <= 0 || frame_index < max_frames);
          ++frame_index) {
         const auto frame_start = std::chrono::steady_clock::now();
-        const bool run_detection = (frame_index % detect_interval) == 0;
+        bool detection_completed_this_loop = false;
+        if (is_detection_ready(pending_detection)) {
+            const AsyncDetectionResult result = pending_detection.get();
+            consume_detection_result(result, last_detections, detected_frames,
+                                     alarm_frames, last_infer_ms, alarm);
+            detection_completed_this_loop = true;
+        }
+
+        const bool submit_detection = (frame_index % detect_interval) == 0 &&
+            !pending_detection.valid();
 
         ImageFrame frame;
-        if (!source.read(frame, run_detection)) {
+        if (!source.read(frame, submit_detection)) {
             std::cout << "no camera frame available" << '\n';
             break;
         }
 
-        std::vector<Detection> detections;
-        const auto infer_start = std::chrono::steady_clock::now();
-        if (run_detection) {
-            detections = frame.has_rgb()
-                ? detector.detect_rgb(frame.rgb.data(), frame.width, frame.height)
-                : detector.detect_image(frame.source);
-            last_detections = detections;
-            ++detected_frames;
+        if (submit_detection && frame.has_nv12()) {
+            std::vector<uint8_t> nv12 = std::move(frame.nv12);
+            const int detect_width = frame.width;
+            const int detect_height = frame.height;
+            const int detect_stride = frame.stride;
+            const int detect_frame_index = frame_index;
+            const uint32_t detect_sequence = frame.sequence;
+            std::string detect_source = frame.source;
+            pending_detection = std::async(std::launch::async,
+                [&detector,
+                 nv12 = std::move(nv12),
+                 detect_width,
+                 detect_height,
+                 detect_stride,
+                 detect_frame_index,
+                 detect_sequence,
+                 detect_source = std::move(detect_source)]() mutable {
+                    return run_detection_task(detector, std::move(nv12), detect_width,
+                                              detect_height, detect_stride, detect_frame_index,
+                                              detect_sequence, std::move(detect_source));
+                });
         }
-        const auto infer_end = std::chrono::steady_clock::now();
 
         ++processed_frames;
-        const auto now = std::chrono::steady_clock::now();
-        const double elapsed_s = std::chrono::duration<double>(now - loop_start).count();
-        const double fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
-        const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
-        if (run_detection && !detections.empty()) {
-            ++alarm_frames;
-            // 打印检测结果（每帧的检测框坐标、置信度、类别）
-            std::cout << "frame " << frame_index << ": detections="
-                      << detections.size() << " seq=" << frame.sequence << '\n';
-            for (const auto& det : detections) {
-                std::cout << "  " << det.label << " score=" << det.score
-                          << " box=(" << det.x << "," << det.y
-                          << " " << det.width << "x" << det.height << ")\n";
-            }
-            // 触发告警（GPIO 输出 + 保存图片）
-            alarm.handle_event(frame.source, detections);
-
-        }
 
         // ====================================================================
         // 推流到 RTSP 客户端
@@ -197,61 +344,62 @@ int SecurityTerminalApp::run_camera_mode()
         //
         // 路径 A：直通路径（当前选择）
         //   条件：frame.has_native_video_frame == true
-        //   流程：VI 原生 VIDEO_FRAME_INFO_S → RK_MPI_VENC_SendFrame → RTSP
-        //   特点：零 CPU 拷贝，无 HUD 叠加，低延迟，ISP 色彩原样传输
+        //   流程：VI 原生 VIDEO_FRAME_INFO_S → Y 平面叠加 → RK_MPI_VENC_SendFrame → RTSP
+        //   特点：不走 NV12 copy/WB，UV 色度平面保持 ISP 原样输出
         //
         // 路径 B：拷贝 + HUD 路径
         //   条件：路径 A 不满足
         //   流程：NV12 copy → draw_rect（画框）→ draw_text（HUD）→
         //         push_frame_rkmpi（MMZ+WB）→ VENC → RTSP
         //   特点：有 CPU 拷贝，有 HUD 叠加，有软件 WB 修正
-        //
-        // 当 VI 路径可用时，优先走路径 A。后续可以扩展在 VI 路径上
-        // 叠加 HUD（需要 RGA 或 VPSS 硬件叠加模块）。
         // ====================================================================
-        if (streamer.is_running() && frame.has_nv12()) {
+        if (streamer.is_running()) {
+            const bool rkmpi_backend = config_.stream.backend == "rtsp" ||
+                config_.stream.backend == "rkmpi" ||
+                config_.stream.backend == "venc";
+            const bool draw_overlay_this_frame = overlay_interval <= 1 ||
+                (frame_index % overlay_interval) == 0 ||
+                detection_completed_this_loop;
 #ifdef USE_RKMPI
             if (frame.has_native_video_frame &&
-                (config_.stream.backend == "rtsp" ||
-                 config_.stream.backend == "rkmpi" ||
-                 config_.stream.backend == "venc")) {
-                // ---- 路径 A：VI 原生帧直送 VENC ----
+                rkmpi_backend) {
+                // ---- 路径 A：VI 原生帧叠加后直送 VENC ----
+                if (draw_overlay_this_frame) {
+                    const std::string hud = build_hud_text(loop_fps, last_detections.size(),
+                                                           alarm_frames, false);
+                    (void)draw_native_inference_overlay(frame, last_detections, hud);
+                }
                 streamer.push_video_frame(frame.native_video_frame);
             } else
 #endif
             {
             // ---- 路径 B：拷贝路径 + HUD 叠加 ----
-            for (const auto& det : last_detections) {
-                draw_rect_nv12(frame.nv12.data(), frame.width, frame.height, frame.stride,
-                               det.x, det.y, det.width, det.height, 255, 2);
+            if (frame.has_nv12()) {
+                if (draw_overlay_this_frame) {
+                    const std::string hud = build_hud_text(loop_fps, last_detections.size(),
+                                                           alarm_frames, rkmpi_backend);
+                    draw_inference_overlay(frame.nv12.data(), frame.width, frame.height, frame.stride,
+                                           last_detections, hud);
+                }
+                streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
             }
-            std::ostringstream hud;
-            hud << std::fixed << std::setprecision(1)
-                << "FPS:" << fps
-                << " DET:" << last_detections.size()
-                << " ALM:" << alarm_frames;
-            if (config_.stream.backend == "rtsp" ||
-                config_.stream.backend == "rkmpi" ||
-                config_.stream.backend == "venc") {
-                hud << " WB";
-            }
-            draw_text_nv12(frame.nv12.data(), frame.width, frame.height, frame.stride,
-                           8, 8, hud.str(), 235, 2);
-            streamer.push_frame(frame.nv12.data(), frame.width, frame.height, frame.stride);
             }
         }
 
+        const auto status_now = std::chrono::steady_clock::now();
+        const double elapsed_s = std::chrono::duration<double>(status_now - loop_start).count();
+        loop_fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
+        const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
+        const double frame_ms = std::chrono::duration<double, std::milli>(status_now - frame_start).count();
         if (processed_frames == 1 || processed_frames % status_interval == 0 ||
-            (run_detection && !detections.empty())) {
-            const double infer_ms = std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
-            const double frame_ms = std::chrono::duration<double, std::milli>(now - frame_start).count();
+            detection_completed_this_loop) {
             std::cout << std::fixed << std::setprecision(2)
                       << "status: frames=" << processed_frames
                       << " detected=" << detected_frames
                       << " alarms=" << alarm_frames
-                      << " fps=" << fps
+                      << " fps=" << loop_fps
                       << " detect_fps=" << detect_fps
-                      << " infer_ms=" << infer_ms
+                      << " infer_ms=" << last_infer_ms
                       << " frame_ms=" << frame_ms
                       << '\n';
         }
@@ -261,6 +409,12 @@ int SecurityTerminalApp::run_camera_mode()
         if (config_.runtime.frame_interval_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(config_.runtime.frame_interval_ms));
         }
+    }
+
+    if (pending_detection.valid()) {
+        const AsyncDetectionResult result = pending_detection.get();
+        consume_detection_result(result, last_detections, detected_frames,
+                                 alarm_frames, last_infer_ms, alarm);
     }
 
     source.close();

@@ -21,6 +21,7 @@
 | `camera_device` | `rkmpi`（RKMPI/VI 后端，推荐）或 `/dev/video11`（V4L2 后端） |
 | `camera_width` / `camera_height` | 采集分辨率 `576x324` |
 | `camera_channel` | VI 通道号（默认 0） |
+| `camera_fps` | VI 输出帧率，当前 `30` |
 | `iq_dir` | rkaiq ISP 3A 校准文件目录（`/etc/iqfiles`，为空则不启动 3A） |
 
 ## stream（推流配置）
@@ -31,8 +32,8 @@
 | `backend` | `rtsp`（推荐）、`rkmpi`、`venc` 或 `http`（MJPEG） |
 | `port` | RTSP 端口号 `8554` |
 | `path` | RTSP 路径 `/live/0` |
-| `fps` | 推流帧率 `15` |
-| `bitrate_kbps` | H.264 码率 `1536` kbps |
+| `fps` | 推流帧率 `30` |
+| `bitrate_kbps` | H.264 码率 `3072` kbps |
 | `gop` | GOP 大小（当前强制 gop=1 all-intra，此字段仅用于日志） |
 | `venc_channel` | VENC 通道号 `7`（避免与 rkipc 冲突） |
 
@@ -54,3 +55,31 @@
 | `frame_interval_ms` | 帧间隔（0=不节流） |
 | `status_interval_frames` | 每隔多少帧输出一次状态 |
 | `detect_interval_frames` | 每隔多少帧运行一次检测 |
+| `overlay_interval_frames` | HUD/检测框叠加间隔，当前 `1` 表示每帧叠加 |
+
+## 当前性能配置
+
+当前板端验证通过的关键配置：
+
+```ini
+[input]
+camera_device = rkmpi
+camera_width = 576
+camera_height = 324
+camera_fps = 30
+
+[stream]
+backend = rtsp
+fps = 30
+bitrate_kbps = 3072
+
+[runtime]
+detect_interval_frames = 5
+overlay_interval_frames = 1
+```
+
+实测结果：
+
+- RTSP 推流约 `29.97fps`。
+- `push/send_ok/get_ok/tx` 同步增长，推流零失败。
+- `detect_fps` 约 `2.8-3.0fps`，推理异步运行，不阻塞推流。

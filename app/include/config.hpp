@@ -18,6 +18,7 @@ struct InputConfig {
     int camera_width = 320;
     int camera_height = 320;
     int camera_channel = 0;
+    int camera_fps = 30;
     std::string iq_dir = "/etc/iqfiles";
 };
 
@@ -63,6 +64,7 @@ struct RuntimeConfig {
     int frame_interval_ms = 200;
     int status_interval_frames = 10;
     int detect_interval_frames = 1;
+    int overlay_interval_frames = 1;
 };
 
 struct AppConfig {

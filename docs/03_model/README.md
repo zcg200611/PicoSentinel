@@ -18,7 +18,8 @@ RKNN 模型
 
 - 优先使用 nano 级模型。
 - 输入尺寸先用 320x320。
-- 第一阶段类别先聚焦 `person` 和 `fire`。
+- 当前模型只可靠检测 `person`。
+- `fire` 需要自定义训练或导入包含火焰类别的模型后再接入。
 - 优先选择单模型方案，先不要同时加载多个模型。
 - 量化优先使用 int8，降低内存和算力压力。
 - 如果后续要加入烟雾检测，可以再扩展 `smoke` 类别。
@@ -42,7 +43,7 @@ RKNN 模型
 | ONNX | `models/onnx/yolov8n_raw.onnx` (由 `yolov8n.onnx` 裁剪 DFL 后生成，6 个 raw head 输出) |
 | RKNN | `models/rknn/security_detect.rknn` (INT8量化，raw head 输出) |
 | 输入尺寸 | `320x320` |
-| 类别 | `person` (COCO class 0, fire 待加) |
+| 类别 | `person` (COCO class 0) |
 | 量化 | `int8` (asymmetric_affine) |
 | 转换工具 | `rknn-toolkit2==2.3.2` + `onnx==1.18.0` |
 | 转换脚本 | `scripts/model/export_yolov8_raw_onnx.py` / `scripts/model/onnx_to_rknn.py` / `scripts/model/convert_onnx_to_rknn.sh` |
@@ -51,7 +52,7 @@ RKNN 模型
 
 ## 当前 M3 判定
 
-当前 COCO person 检测已通过板端验证，后续需要换 face/head 专用模型才能稳定检测人脸。现用模型是 COCO 80 类 YOLOv8n，`person` 对应 COCO class 0。
+当前 COCO person 检测已通过板端验证。现用模型是 COCO 80 类 YOLOv8n，`person` 对应 COCO class 0。
 
 注意事项：
 
@@ -70,3 +71,13 @@ RKNN 模型
 - 输出是否已经包含 NMS。
 - 坐标是归一化坐标还是输入图尺寸坐标。
 - 类别 ID 是否和 `models/labels/security_labels.txt` 一致。
+
+## fire 接入要求
+
+当前不能通过修改标签文件启用 fire。要加入 fire 检测，需要同时满足：
+
+- 模型训练集或来源模型包含 `fire` 类。
+- 导出的 ONNX/RKNN 输出类别通道包含 `fire` 对应 class id。
+- `models/labels/security_labels.txt` 的顺序与模型类别顺序一致。
+- `detector.cpp` 后处理从当前的 class 0 person 过滤，改为按目标类别列表解析 `person` 和 `fire`。
+- 单张图片和摄像头模式分别验证 fire 的召回率、误报率和阈值。

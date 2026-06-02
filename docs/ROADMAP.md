@@ -34,10 +34,10 @@
 
 ## M4：摄像头输入 ✅ (已完成)
 
-- 确认摄像头设备节点和格式：RV1106 ISP 节点 `/dev/video14`，NV12，576x324。
-- 摄像头帧通过 V4L2 mmap 取流，NV12 转 RGB 后直接进入 RKNN 推理。
-- 已接入实时检测循环，支持 `camera_max_frames = 0` 长运行、SIGINT/SIGTERM 退出、帧率节流和运行状态统计。
-- 控制帧率，避免 256 MB RAM 下内存压力过高。
+- 确认摄像头设备和格式：SC3336 → ISP → NV12，当前输出 `576x324`。
+- 当前使用 RKMPI/VI 后端（`camera_device = rkmpi`），不直接走 V4L2 主路径。
+- VI 通道配置 `camera_fps = 30`，DMABUF 原生帧用于直通推流。
+- 实时循环支持 `camera_max_frames = 0` 长运行、SIGINT/SIGTERM 退出和运行状态统计。
 
 ## M5：RTSP 推流 + ISP 色彩校准 ✅ (已完成)
 
@@ -48,14 +48,27 @@
 - 实现 VI 设备初始化完整序列：Dev → Pipe → Channel（参照 Rockchip simple_vi_bind_venc_rtsp 示例）。
 - 保留软件 WB 修正作为 fallback（CPU copy 路径的 U/V 通道偏移修正）。
 - NV12 → RGB 转换 + JPEG 编码用于 MJPEG/HTTP 推流。
-- ~16.5fps 稳定推流（576x324 NV12），推流管道零丢帧。
-- 帧率、检测数、告警计数 HUD 显示（当前 fallback 路径叠加）。
+- RTSP 直通路径使用 VI 原生帧送 VENC，不走 CPU copy/MMZ fallback。
 
-## M6：检测框叠加 + 告警完善
+## M6：30fps 推流 + 异步推理 + HUD 叠加 ✅ (已完成)
 
-- 在直通路径上叠加检测框（通过 RGA 硬件或 VPSS）。
-- 保存告警图片或事件摘要。
-- 接入 GPIO 告警。
-- 接入 MQTT 上报。
-- 接入 systemd 或 init.d 自启动。
+- 推流配置 `fps = 30`、`bitrate_kbps = 3072`、`camera_fps = 30`。
+- 板端验证 `push=300 send_ok=300 get_ok=300 tx=300`，推流管道零失败。
+- 实测 RTSP 推流约 `29.97fps`，VLC 打开 `rtsp://172.32.0.93:8554/live/0` 可稳定观看。
+- 推理改为后台异步任务：主循环只提交检测帧 NV12，后台执行 `NV12→RGB → RKNN`。
+- 修复同步 `NV12→RGB` 阻塞主循环导致的 `~25fps` 问题。
+- 直通路径每帧在 VI 原生帧 Y 平面叠加 `FPS/DET/ALM` HUD 和检测框，`overlay_interval_frames = 1`，画面不闪烁。
+
+## M7：告警完善 + 自启动
+
+- 保存告警图片或事件摘要，保存帧需带检测框。
+- 接入 GPIO 告警并做板端验证。
+- 接入 MQTT 上报并做断网/重连测试。
+- 接入 init.d 自启动。
 - 长时间运行测试，观察内存、CPU、eMMC 写入和网络重连。
+
+## M8：fire 自定义模型
+
+- 当前 RKNN 是 COCO YOLOv8n，只可靠检测 `person`。
+- `models/labels/security_labels.txt` 中 `fire` 是预留标签，当前后处理没有启用火焰类别。
+- 接入 fire 需要训练或导入包含 `fire` 类的模型，重新转换 RKNN，并按新类别 ID 更新后处理。

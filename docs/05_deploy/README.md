@@ -37,9 +37,6 @@ scp config/app/security-terminal.ini root@172.32.0.93:/opt/luckfox-ai-security/c
 # 先杀掉旧进程
 killall -9 security-terminal
 
-# 设置摄像头曝光/增益（优化亮度）
-v4l2-ctl -d /dev/v4l-subdev2 -c exposure=800 -c analogue_gain=1000
-
 # 运行（必须设置 LD_LIBRARY_PATH 包含 /oem/usr/lib，否则找不到 librkaiq.so）
 export LD_LIBRARY_PATH=/opt/luckfox-ai-security/lib:/oem/usr/lib
 /opt/luckfox-ai-security/security-terminal /opt/luckfox-ai-security/config/security-terminal.ini
@@ -52,6 +49,24 @@ rtsp://172.32.0.93:8554/live/0
 ```
 
 VLC 打开此地址即可查看实时画面。
+
+当前已验证配置：
+
+- 输入：RKMPI/VI，`576x324@30fps`
+- ISP：rkaiq + `/etc/iqfiles`
+- 推流：RKMPI/VENC H.264 + librtsp
+- 叠加：每帧 HUD/检测框，`overlay_interval_frames = 1`
+- 模型：COCO `person`，不包含可靠 fire 检测
+
+正常运行日志应包含：
+
+```text
+camera input: backend=RKMPI/VI ... fps=30 format=NV12
+overlay interval frames: 1
+RKMPI/VENC H.264: ... fps=30 bitrate=3072kbps ...
+RTSP: direct VI frame path enabled ...
+RTSP stats: push=300 send_ok=300 get_ok=300 tx=300 ...
+```
 
 ## 部署脚本
 

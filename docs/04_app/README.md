@@ -2,7 +2,7 @@
 
 本目录记录板端 C/C++ 检测程序设计。
 
-## 初版 APP 职责
+## 当前 APP 职责
 
 1. 读取配置文件。
 2. 加载 RKNN 模型。
@@ -10,15 +10,20 @@
 4. 执行预处理。
 5. 调用 NPU 推理。
 6. 执行后处理。
-7. 输出人像和火焰检测结果。
-8. 保存告警图片。
-9. 触发 GPIO 告警。
-10. 发送 MQTT 告警。
-11. 预留喇叭声音播放接口。
+7. 输出 person 检测结果。
+8. RTSP/H.264 实时推流。
+9. 在推流画面上叠加 `FPS/DET/ALM` HUD 和检测框。
+10. 预留保存告警图片、GPIO、MQTT、喇叭声音播放接口。
 
-## 初期建议
+## 当前运行模式
 
-先实现“单张图片检测”，再扩展到“摄像头实时检测”。这样更容易判断问题来自模型、图片、预处理还是摄像头。
+当前主运行模式是 `camera + rtsp`：
+
+- 摄像头输入：RKMPI/VI，`576x324`，`30fps`。
+- ISP 色彩：rkaiq 加载 `/etc/iqfiles` 中的 SC3336 IQ 文件。
+- 推流：RKMPI/VENC H.264 + Rockchip librtsp。
+- 推理：后台异步执行 `NV12→RGB → RKNN`，避免阻塞 30fps 推流主循环。
+- 叠加：每帧在 VI 原生帧 Y 平面绘制 HUD 和检测框。
 
 ## 推荐模块划分
 
@@ -43,11 +48,11 @@ runtime.cpp
   初始化 Detector → ImageSource → Streamer
     主循环：
       1. source.read()    → 获取一帧（VI/V4L2）
-      2. detector.detect() → NPU 推理（间隔执行）
-      3. alarm.handle()    → 告警处理
+      2. async detect      → 后台 NV12→RGB + NPU 推理（间隔提交）
+      3. alarm.handle()    → 检测完成后处理告警
       4. streamer.push()   → RTSP 推流
-          ├─ 直通路径: VI 原生帧 → VENC（零拷贝）
-          └─ fallback: NV12 copy → 画框/HUD → VENC
+          ├─ 直通路径: VI 原生帧 → HUD/框 → VENC
+          └─ fallback: NV12 copy → HUD/框 → VENC/MJPEG
 ```
 
 ## 当前模块状态
@@ -55,15 +60,15 @@ runtime.cpp
 | 模块 | 当前状态 | 下一步 |
 | --- | --- | --- |
 | 图片输入 | ✅ stb_image 加载 | — |
-| 摄像头输入（V4L2） | ✅ /dev/video11 NV12 采集 | — |
+| 摄像头输入（V4L2） | ✅ /dev/video11 NV12 采集 fallback | 当前主路径使用 VI |
 | 摄像头输入（VI） | ✅ rkaiq + RKMPI VI 硬件采集 | 当前使用中 |
 | rkaiq ISP 3A | ✅ AWB/AE/CCM 加载 SC3336 IQ | — |
-| RKNN 检测 | ✅ 完整推理：rknn_init → preprocess → rknn_run → postprocess | 板端实测调优 |
+| RKNN 检测 | ✅ COCO person：rknn_init → preprocess → rknn_run → postprocess | fire 需自定义模型 |
 | VENC H.264 编码 | ✅ gop=1 all-intra 硬件编码 | — |
-| RTSP 推流 | ✅ Rockchip librtsp 服务器 | 直通路径检测框叠加 |
+| RTSP 推流 | ✅ Rockchip librtsp，`576x324@30fps` | 长时间稳定性测试 |
 | MJPEG/HTTP | ✅ libjpeg NV12→JPEG 推流 | — |
 | 软件 WB 修正 | ✅ U/V 通道偏移修正（fallback 路径） | — |
-| HUD 显示 | ✅ FPS/DET/ALM/WB（fallback 路径叠加） | 直通路径叠加 |
+| HUD 显示 | ✅ FPS/DET/ALM，每帧叠加，画面不闪 | — |
 | 告警保存 | 打印保存路径 | 保存检测框标注图片 |
 | GPIO/MQTT/音频 | 预留接口 | 板端验证后逐个接入 |
 

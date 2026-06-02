@@ -34,7 +34,7 @@
 
 | 节点 | 用途 |
 | --- | --- |
-| `/dev/video11` | rkisp_mainpath — ISP 主路径输出 NV12（当前使用） |
+| `/dev/video11` | rkisp_mainpath — ISP 主路径输出 NV12（V4L2 fallback 可用） |
 | `/dev/video14` | rkisp_mainpath_4x4sampling — 降采样路径 |
 | `/dev/v4l-subdev2` | SC3336 传感器控制（exposure/gain） |
 | `/dev/v4l-subdev3` | rkisp-isp-subdev — ISP 子设备 |
@@ -42,7 +42,7 @@
 | `/dev/video20` | rkisp-input-params — ISP 3A 参数输入 |
 | `/dev/video0` | rkcif-mipi-lvds — Bayer RAW 直出 |
 
-当前使用 **RKMPI/VI 后端**（`camera_device = rkmpi`），不走 V4L2 节点。
+当前程序使用 **RKMPI/VI 后端**（`camera_device = rkmpi`），通过 VI 获取 DMABUF 原生帧，不直接从 V4L2 节点取流。V4L2 路径保留为 fallback。
 
 ## ISP 管线拓扑
 
@@ -62,6 +62,17 @@ SC3336 sensor (SBGGR10_1X10/2304x1296)
 - AE 自动曝光（适配环境亮度）
 - CCM 色彩校正矩阵（校准传感器色彩）
 - IQ 文件：`/etc/iqfiles/sc3336_CMK-OT2119-PC1_30IRC-F16.json`
+
+## 当前视频参数
+
+| 项目 | 当前值 |
+| --- | --- |
+| 后端 | RKMPI/VI |
+| 采集分辨率 | `576x324` |
+| 采集帧率 | `30fps` |
+| 像素格式 | NV12 (`RK_FMT_YUV420SP`) |
+| 推流路径 | VI 原生帧 → Y 平面 HUD/框 → VENC → RTSP |
+| RTSP 地址 | `rtsp://172.32.0.93:8554/live/0` |
 
 ## I2C 设备
 

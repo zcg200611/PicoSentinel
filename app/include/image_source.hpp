@@ -56,13 +56,15 @@ void draw_rect_nv12(uint8_t* nv12, int width, int height, int stride,
                     int x, int y, int w, int h, uint8_t color_y, int thickness);
 void draw_text_nv12(uint8_t* nv12, int width, int height, int stride,
                     int x, int y, const std::string& text, uint8_t color_y, int scale);
+void convert_nv12_to_rgb(const uint8_t* nv12, int width, int height, int stride, int uv_stride,
+                         std::vector<uint8_t>& rgb);
 
 class ImageSource {
 public:
     explicit ImageSource(InputConfig config);
 
     bool open();
-    bool read(ImageFrame& frame, bool need_rgb = true);
+    bool read(ImageFrame& frame, bool need_cpu_frame = true);
     void release(ImageFrame& frame);
     void close();
 
