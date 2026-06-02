@@ -29,7 +29,10 @@
 #include "streamer.hpp"
 
 #include <chrono>
+#include <algorithm>
 #include <csignal>
+#include <cstdlib>
+#include <ctime>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -49,9 +52,12 @@ volatile std::sig_atomic_t g_stop_requested = 0;
 struct AsyncDetectionResult {
     int frame_index = 0;
     uint32_t sequence = 0;
+    int width = 0;
+    int height = 0;
     std::string source;
     double infer_ms = 0.0;
     std::vector<Detection> detections;
+    std::vector<uint8_t> rgb;
 };
 
 void request_stop(int)
@@ -63,6 +69,15 @@ bool is_detection_ready(std::future<AsyncDetectionResult>& pending_detection)
 {
     return pending_detection.valid() &&
         pending_detection.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+}
+
+void configure_time_zone(const std::string& time_zone)
+{
+    if (time_zone.empty()) {
+        return;
+    }
+    setenv("TZ", time_zone.c_str(), 1);
+    tzset();
 }
 
 AsyncDetectionResult run_detection_task(Detector& detector,
@@ -77,12 +92,15 @@ AsyncDetectionResult run_detection_task(Detector& detector,
     AsyncDetectionResult result;
     result.frame_index = frame_index;
     result.sequence = sequence;
+    result.width = width;
+    result.height = height;
     result.source = std::move(source);
 
     const auto infer_start = std::chrono::steady_clock::now();
     std::vector<uint8_t> rgb;
     convert_nv12_to_rgb(nv12.data(), width, height, stride, stride, rgb);
     result.detections = detector.detect_rgb(rgb.data(), width, height);
+    result.rgb = std::move(rgb);
     const auto infer_end = std::chrono::steady_clock::now();
     result.infer_ms = std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
     return result;
@@ -113,7 +131,9 @@ void consume_detection_result(const AsyncDetectionResult& result,
                   << " box=(" << det.x << "," << det.y
                   << " " << det.width << "x" << det.height << ")\n";
     }
-    alarm.handle_event(result.source, result.detections);
+    alarm.handle_frame_event(result.source, result.detections, result.rgb.data(),
+                             result.width, result.height, result.frame_index,
+                             result.sequence);
 }
 
 std::string build_hud_text(double fps, size_t detection_count, int alarm_frames, bool show_wb)
@@ -129,6 +149,25 @@ std::string build_hud_text(double fps, size_t detection_count, int alarm_frames,
     return hud.str();
 }
 
+std::string build_date_text()
+{
+    std::time_t now = std::time(nullptr);
+    std::tm local_time{};
+    localtime_r(&now, &local_time);
+
+    char text[32] = {};
+    std::strftime(text, sizeof(text), "%Y.%m.%d %H:%M:%S", &local_time);
+    return text;
+}
+
+int right_aligned_text_x(int width, const std::string& text, int scale, int margin)
+{
+    const int glyph_w = 3 * scale;
+    const int advance = glyph_w + scale;
+    const int bg_w = static_cast<int>(text.size()) * advance + scale;
+    return std::max(margin, width - margin - bg_w + scale);
+}
+
 void draw_inference_overlay(uint8_t* nv12, int width, int height, int stride,
                             const std::vector<Detection>& detections,
                             const std::string& hud)
@@ -142,6 +181,11 @@ void draw_inference_overlay(uint8_t* nv12, int width, int height, int stride,
                        det.x, det.y, det.width, det.height, 255, 2);
     }
     draw_text_nv12(nv12, width, height, stride, 8, 8, hud, 235, 2);
+
+    const std::string date_text = build_date_text();
+    const int date_scale = 2;
+    const int date_x = right_aligned_text_x(width, date_text, date_scale, 8);
+    draw_text_nv12(nv12, width, height, stride, date_x, 8, date_text, 235, date_scale);
 }
 
 #ifdef USE_RKMPI
@@ -192,6 +236,8 @@ SecurityTerminalApp::SecurityTerminalApp(AppConfig config)
 int SecurityTerminalApp::run()
 {
     std::cout << "input mode: " << config_.input.mode << '\n';
+    configure_time_zone(config_.runtime.time_zone);
+    std::cout << "time zone: " << config_.runtime.time_zone << '\n';
 
     if (config_.input.mode == "image") {
         return run_image_mode();

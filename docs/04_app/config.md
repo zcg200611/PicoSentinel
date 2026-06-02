@@ -41,9 +41,9 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `enable_save_image` | 是否保存告警图片或事件 |
-| `save_dir` | 告警输出目录 |
-| `cooldown_seconds` | 告警冷却时间，避免连续触发 |
+| `enable_save_image` | 是否保存检测事件图片 |
+| `save_dir` | 检测事件 JPEG 输出目录 |
+| `cooldown_seconds` | 图片保存冷却时间，当前 `3` 秒，避免连续写入 eMMC |
 | `enable_gpio` | 是否启用 GPIO |
 | `enable_mqtt` | 是否启用 MQTT |
 
@@ -56,6 +56,7 @@
 | `status_interval_frames` | 每隔多少帧输出一次状态 |
 | `detect_interval_frames` | 每隔多少帧运行一次检测 |
 | `overlay_interval_frames` | HUD/检测框叠加间隔，当前 `1` 表示每帧叠加 |
+| `time_zone` | HUD 日期时间使用的进程时区，当前 `CST-8` |
 
 ## 当前性能配置
 
@@ -76,6 +77,7 @@ bitrate_kbps = 3072
 [runtime]
 detect_interval_frames = 5
 overlay_interval_frames = 1
+time_zone = CST-8
 ```
 
 实测结果：

@@ -47,6 +47,7 @@ frame 100: detections=2 seq=337
 - [ ] RTSP 管道零失败（`push/send_ok/get_ok/tx` 同步增长）
 - [ ] 左上角 HUD 稳定不闪（`overlay interval frames: 1`）
 - [ ] 检测框正确（位置/大小合理）
+- [ ] 检测到目标后，本地生成 `/opt/luckfox-ai-security/logs/events/event_*.jpg`，图片右上角带时间戳
 - [ ] 当前只验证 person 检测；fire 未接入当前模型
 - [ ] 推流稳定无中断
 - [ ] 信号退出（Ctrl-C）干净（日志含 `camera loop stopped by signal`）
@@ -61,6 +62,7 @@ frame 100: detections=2 seq=337
 | VLC 卡在第一帧 | IDR 帧缺失 | 确认 VENC 配置 gop=1 all-intra |
 | 推流只有约 25fps | `NV12→RGB` 在主循环同步执行 | 确认当前版本后台异步执行 `NV12→RGB → RKNN` |
 | HUD/检测框闪烁 | `overlay_interval_frames` 大于 1 | 设置 `overlay_interval_frames = 1` |
+| 未保存检测图片 | `enable_save_image` 关闭或目录不可写 | 确认 `enable_save_image = true`，检查 `save_dir` 权限 |
 | 没有 fire 检测 | 当前 RKNN 只可靠检测 COCO person | 需要替换为包含 fire 类的自定义模型 |
 | RKSockServer bind failed | rkipc 已在运行 | `killall -9 rkipc` |
 | `/dev/video11` 设备忙 | 上一个进程未释放 | `fuser /dev/video11` 找到 PID 并 kill |

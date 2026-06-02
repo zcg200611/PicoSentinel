@@ -74,6 +74,7 @@ void apply_value(AppConfig& config, const std::string& section, const std::strin
         else if (key == "status_interval_frames") config.runtime.status_interval_frames = std::stoi(value);
         else if (key == "detect_interval_frames") config.runtime.detect_interval_frames = std::stoi(value);
         else if (key == "overlay_interval_frames") config.runtime.overlay_interval_frames = std::stoi(value);
+        else if (key == "time_zone") config.runtime.time_zone = value;
     } else if (section == "stream") {
         if (key == "enabled") config.stream.enabled = parse_bool(value);
         else if (key == "backend") config.stream.backend = value;

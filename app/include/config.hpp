@@ -65,6 +65,7 @@ struct RuntimeConfig {
     int status_interval_frames = 10;
     int detect_interval_frames = 1;
     int overlay_interval_frames = 1;
+    std::string time_zone = "CST-8";
 };
 
 struct AppConfig {

@@ -56,6 +56,7 @@ VLC 打开此地址即可查看实时画面。
 - ISP：rkaiq + `/etc/iqfiles`
 - 推流：RKMPI/VENC H.264 + librtsp
 - 叠加：每帧 HUD/检测框，`overlay_interval_frames = 1`
+- 告警图片：检测到目标后保存 JPEG 到 `/opt/luckfox-ai-security/logs/events`，图片右上角带时间戳
 - 模型：COCO `person`，不包含可靠 fire 检测
 
 正常运行日志应包含：
@@ -66,6 +67,7 @@ overlay interval frames: 1
 RKMPI/VENC H.264: ... fps=30 bitrate=3072kbps ...
 RTSP: direct VI frame path enabled ...
 RTSP stats: push=300 send_ok=300 get_ok=300 tx=300 ...
+saved alarm image: /opt/luckfox-ai-security/logs/events/event_...jpg detections=...
 ```
 
 ## 部署脚本

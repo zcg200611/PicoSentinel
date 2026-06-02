@@ -13,7 +13,7 @@
 7. 输出 person 检测结果。
 8. RTSP/H.264 实时推流。
 9. 在推流画面上叠加 `FPS/DET/ALM` HUD 和检测框。
-10. 预留保存告警图片、GPIO、MQTT、喇叭声音播放接口。
+10. 保存检测事件 JPEG，预留 GPIO、MQTT、喇叭声音播放接口。
 
 ## 当前运行模式
 
@@ -69,7 +69,7 @@ runtime.cpp
 | MJPEG/HTTP | ✅ libjpeg NV12→JPEG 推流 | — |
 | 软件 WB 修正 | ✅ U/V 通道偏移修正（fallback 路径） | — |
 | HUD 显示 | ✅ FPS/DET/ALM，每帧叠加，画面不闪 | — |
-| 告警保存 | 打印保存路径 | 保存检测框标注图片 |
+| 告警保存 | ✅ 保存带检测框和时间戳的 JPEG 图片到 `save_dir` | 后续云端上传 |
 | GPIO/MQTT/音频 | 预留接口 | 板端验证后逐个接入 |
 
 ## 目录说明
