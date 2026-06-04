@@ -1,6 +1,6 @@
 # 总体架构
 
-本项目按“文档层、模型层、应用 APP 层”推进。当前已跑通 RV1106 板端摄像头、RKNN person 检测、RTSP 推流和 HUD/检测框叠加。后续主要工作是告警输出、自启动和 fire 自定义模型。
+本项目按“板端检测层、上位服务器层、网页展示层”推进。当前已跑通 RV1106 板端摄像头、RKNN person 检测、RTSP 推流、HUD/检测框叠加、检测事件本地保存，以及 Linux 上位服务器 WebRTC/HLS 视频显示和 MQTT 报警网页展示。
 
 ## 三层职责
 
@@ -13,6 +13,9 @@
 
 应用 APP 层 app/ + config/
   运行在板端，负责读取配置、输入图像、调用检测器、触发告警和输出日志。
+
+上位服务器层 server/
+  运行在 Linux 服务器，负责视频协议转换、报警接收、数据库保存和网页展示。
 ```
 
 ## 应用主流程（摄像头 + 推流模式）
@@ -50,12 +53,46 @@
 | `streamer.*` | H.264 VENC 编码 + RTSP/MJPEG 推流 | 长时间稳定性调优 |
 | `alarm.*` | 告警输出总入口 | 接入真实保存、GPIO、MQTT、音频播放 |
 
+## 上位服务器流程
+
+```text
+板端 RTSP: rtsp://172.32.0.93:8554/live/0
+  ↓
+MediaMTX path: luckfox0
+  ↓
+WebRTC: http://服务器IP:8889/luckfox0
+HLS:    http://服务器IP:8888/luckfox0
+  ↓
+浏览器视频显示
+
+板端 MQTT: luckfox/security/events
+  ↓
+Windows Mosquitto: 172.32.0.100:1883
+  ↓
+FastAPI MQTT worker
+  ↓
+SQLite: server/data/security.db
+  ↓
+WebSocket: /ws/events
+  ↓
+浏览器报警列表
+```
+
+## 服务端模块边界
+
+| 模块 | 当前职责 | 后续替换点 |
+| --- | --- | --- |
+| `server/mediamtx/` | 拉取板端 RTSP，输出 WebRTC/HLS | 多设备 path、录像配置 |
+| `server/backend/app/main.py` | FastAPI、网页、API、WebSocket | 用户登录、设备管理、远程配置 |
+| `server/backend/app/db.py` | SQLite 初始化和报警事件读写 | 数据迁移、分页查询 |
+| `server/backend/app/mqtt_worker.py` | 订阅 `luckfox/security/events` | MQTT 鉴权、断线重连日志 |
+
 ## 资源约束策略
 
 - 默认输入尺寸从 `320x320` 开始。
 - 当前只可靠检测 COCO `person`，`fire` 需要自定义模型。
 - 主进程内使用后台异步推理任务，避免 `NV12→RGB` 和 RKNN 推理阻塞 30fps 推流主循环。
-- 告警图片、日志和 MQTT 上报都做限频，减少 eMMC 写入和误报风暴。
+- 告警图片、日志和 MQTT 上报都做限频，减少 eMMC 写入、数据库写入和误报风暴。
 - 板端只部署 `.rknn`、标签文件、可执行程序和配置文件，不放训练数据和大模型源文件。
 - 推流采用 VI→VENC 直通路径；只有 HUD/检测框会写 Y 平面，UV 色度保持 ISP 原样输出。
 
@@ -68,4 +105,5 @@
 5. `M4` ✅：摄像头实时输入跑通（RKMPI/VI + NV12）。
 6. `M5` ✅：RTSP 推流 + rkaiq ISP 色彩校准（VI→VENC 直通路径）。
 7. `M6` ✅：30fps RTSP、异步推理、每帧 HUD/检测框叠加。
-8. `M7`：告警保存、GPIO、MQTT、音频、自启动和长时间稳定运行。
+8. `M7` ✅：检测事件本地 JPEG 保存，图片带检测框和时间戳。
+9. `M8` ✅：Linux 上位服务器 MVP，MediaMTX WebRTC/HLS + FastAPI/MQTT/SQLite/WebSocket，网页视频画面和报警列表已验证。

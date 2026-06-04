@@ -1,0 +1,22 @@
+logLevel: info
+logDestinations: [stdout]
+
+rtsp: true
+rtspAddress: :8554
+
+hls: true
+hlsAddress: :8888
+hlsAllowOrigin: '*'
+hlsVariant: lowLatency
+
+webrtc: true
+webrtcAddress: :8889
+webrtcAllowOrigin: '*'
+webrtcLocalUDPAddress: :8189
+webrtcAdditionalHosts: []
+
+paths:
+  luckfox0:
+    source: rtsp://172.32.0.93:8554/live/0
+    sourceOnDemand: yes
+    rtspTransport: tcp

@@ -59,16 +59,48 @@
 - 修复同步 `NV12→RGB` 阻塞主循环导致的 `~25fps` 问题。
 - 直通路径每帧在 VI 原生帧 Y 平面叠加 `FPS/DET/ALM` HUD 和检测框，`overlay_interval_frames = 1`，画面不闪烁。
 
-## M7：告警完善 + 自启动
+## M7：告警保存 ✅ (已完成)
 
-- 保存告警图片或事件摘要，保存帧需带检测框和时间戳。
+- 保存告警图片或事件摘要，保存帧带检测框和时间戳。
+- 保存路径 `/opt/luckfox-ai-security/logs/events`。
+- 当前 `cooldown_seconds = 3`，避免连续写入 eMMC。
+
+## M8：Linux 上位服务器 MVP ✅ (已完成)
+
+- 新增 `server/`，与板端 `app/` 分离。
+- 视频链路：板端 RTSP → MediaMTX → WebRTC/HLS → 浏览器。
+- 报警链路：板端 MQTT → FastAPI → SQLite → WebSocket → 浏览器。
+- 初始 path：`luckfox0`。
+- 初始 MQTT topic：`luckfox/security/events`。
+- 初始数据库：`server/data/security.db`。
+- 初始网页展示：视频 iframe、报警时间、类别、置信度、检测框、串口状态。
+- 当前 MQTT → broker → FastAPI → SQLite → WebSocket → 网页报警列表已打通。
+- 当前 MQTT broker：Windows Mosquitto `172.32.0.100:1883`。
+- bbox 字段已统一归一化为 `width/height`。
+- `/api/config` 已返回 WebRTC 地址 `192.168.126.128:8889`，网页 `http://192.168.126.128:8000` 可访问。
+- 网页视频画面和报警列表已完成联调验证。
+
+## M9：板端 MQTT 上报 + GPIO + 自启动
+
+- MQTT 上报代码已接入：板端直接用 MQTT 3.1.1 QoS0 发布 JSON，不依赖外部 MQTT C 库。
+- 当前联调配置已打开 `enable_mqtt`，`mqtt_host = 172.32.0.100`。
+- 板端检测到 `person` 后自动发布 MQTT，服务端入库并刷新网页已完成验证。
 - 接入 GPIO 告警并做板端验证。
-- 接入 MQTT 上报并做断网/重连测试。
+- 做 MQTT 断网/重连测试。
 - 接入 init.d 自启动。
 - 长时间运行测试，观察内存、CPU、eMMC 写入和网络重连。
 
-## M8：fire 自定义模型
+## M10：fire 自定义模型
 
 - 当前 RKNN 是 COCO YOLOv8n，只可靠检测 `person`。
 - `models/labels/security_labels.txt` 中 `fire` 是预留标签，当前后处理没有启用火焰类别。
 - 接入 fire 需要训练或导入包含 `fire` 类的模型，重新转换 RKNN，并按新类别 ID 更新后处理。
+
+## M11：管理后台增强
+
+- 多设备管理。
+- 报警截图上传。
+- 录像回放。
+- 用户登录。
+- 远程配置阈值。
+- systemd 自启动。

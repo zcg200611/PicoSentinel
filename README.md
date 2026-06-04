@@ -1,6 +1,6 @@
 # Luckfox Pico Ultra W 边缘 AI 安防检测终端
 
-这是一个面向 Luckfox Pico Ultra W / RV1106 的边缘 AI 安防检测终端。当前已跑通板端 RKMPI/VI 摄像头输入、rkaiq ISP 色彩校准、RKNN person 检测、RTSP/H.264 推流和每帧 HUD/检测框叠加。
+这是一个面向 Luckfox Pico Ultra W / RV1106 的边缘 AI 安防检测终端。当前已跑通板端 RKMPI/VI 摄像头输入、rkaiq ISP 色彩校准、RKNN person 检测、RTSP/H.264 推流、每帧 HUD/检测框叠加和检测事件本地保存。下一阶段扩展 Linux 上位服务器：MediaMTX 承接 RTSP 并输出 WebRTC/HLS，FastAPI 通过 MQTT 接收报警并推送到网页。
 
 ## 硬件约束
 
@@ -19,6 +19,7 @@
 ├── docs/                 # 文档层：板卡、环境、模型、应用、部署、测试说明
 ├── models/               # 模型层：原始模型、ONNX、RKNN、标签文件
 ├── app/                  # 应用 APP 层：检测主程序源码、资源、运行日志目录
+├── server/               # 上位服务器：MediaMTX 配置、FastAPI、SQLite、WebSocket、网页
 ├── scripts/              # 脚本层：主机端、板端、模型转换、部署脚本
 ├── test_images/          # 测试图片层：原始测试图、预期结果、实际输出
 ├── config/               # 配置层：应用配置、systemd 配置样例
@@ -33,6 +34,8 @@
 - 应用 APP 层：✅ C++ detector 已接入 RKNN Runtime，支持 RKMPI/VI 实时摄像头输入和 RTSP 推流。
 - 推流层：✅ rkaiq + RKMPI/VI + VENC + librtsp 已验证，`576x324`、`30fps`、VLC 可观看。
 - 显示层：✅ 直通路径每帧叠加 `FPS/DET/ALM` HUD 和检测框，稳定不闪。
+- 告警层：✅ 检测事件保存为本地 JPEG，图片带检测框和时间戳。
+- 服务端层：已建立 `server/` 初始骨架，规划 `RTSP → MediaMTX → WebRTC/HLS` 和 `MQTT → FastAPI → SQLite → WebSocket`。
 - 部署层：✅ 提供交叉编译脚本和板端部署脚本，部署路径 `/opt/luckfox-ai-security/`。
 - Git：已初始化仓库，构建产物、日志、大模型文件和 SDK 目录默认不提交。
 
@@ -40,6 +43,8 @@
 
 - [总体架构](docs/00_architecture/README.md)
 - [开发路线图](docs/ROADMAP.md)
+- [项目日志](docs/PROJECT_LOG.md)
+- [上位服务器说明](docs/07_server/README.md)
 - [模型说明](docs/03_model/README.md)
 - [APP 说明](docs/04_app/README.md)
 - [部署说明](docs/05_deploy/README.md)
@@ -51,7 +56,8 @@
 3. 使用 `backend = rtsp` 走 RKMPI/VENC H.264 推流。
 4. 使用 VLC 打开 `rtsp://172.32.0.93:8554/live/0` 验证实时画面。
 5. 当前检测目标为 COCO `person`。火焰检测需要替换为包含 `fire` 类的自定义模型。
-6. 后续逐步完善告警保存、GPIO、MQTT、音频和自启动服务。
+6. 使用 `server/` 在 Linux 上位服务器部署 MediaMTX、FastAPI、SQLite、WebSocket 和网页。
+7. 后续逐步完善 MQTT 上报、GPIO、音频、systemd 自启动、用户登录、录像回放和远程配置。
 
 ## SDK 和普通 Linux 镜像的区别
 
@@ -72,7 +78,7 @@
 - 模型优先选择 YOLOv5n / YOLOv8n / MobileNet-SSD 这类小模型。
 - 当前模型只可靠输出 `person`，`models/labels/security_labels.txt` 中的 `fire` 是预留标签。
 - 输入分辨率使用 `320x320`，摄像头输出使用 `576x324`。
-- 不做复杂 Web 后台，当前以 RTSP/VLC 实时画面为主。
+- Web 后台从轻量服务端开始：MediaMTX 负责视频协议转换，FastAPI 负责报警数据和网页。
 - 日志和告警图片写入 eMMC 要控制大小，避免长期运行写爆存储。
 
 ## 已确认方向
@@ -81,13 +87,15 @@
 - 当前检测目标：COCO `person`。
 - 待接入检测目标：`fire` 自定义模型。
 - 告警方式：保存图片、GPIO、MQTT。
-- 后期扩展：喇叭声音播放。
+- 服务端方式：MediaMTX、FastAPI、SQLite、WebSocket、MQTT。
+- 后期扩展：多设备管理、报警截图上传、录像回放、用户登录、远程配置阈值、喇叭声音播放。
 
 ## 下一步
 
-下一步建议完善告警输出和模型能力：
+下一步建议推进服务端 MVP 和板端 MQTT：
 
-- 接入真正的告警图片保存，保存带检测框的事件帧。
-- 验证 GPIO 输出和 MQTT 上报。
+- 验证 MediaMTX 拉取 `rtsp://172.32.0.93:8554/live/0` 并通过 WebRTC 展示。
+- 启动 FastAPI 和 MQTT broker，用测试消息验证 SQLite 入库和 WebSocket 推送。
+- 修改板端 `alarm.cpp`，将检测事件发布到 `luckfox/security/events`。
 - 接入包含 `fire` 类的自定义 RKNN 模型，并更新后处理类别映射。
-- 增加长时间运行测试和自启动脚本。
+- 增加长时间运行测试和 systemd 自启动脚本。

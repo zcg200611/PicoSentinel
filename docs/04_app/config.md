@@ -46,6 +46,11 @@
 | `cooldown_seconds` | 图片保存冷却时间，当前 `3` 秒，避免连续写入 eMMC |
 | `enable_gpio` | 是否启用 GPIO |
 | `enable_mqtt` | 是否启用 MQTT |
+| `mqtt_host` | MQTT broker 地址，部署时填写 Linux 上位服务器 IP |
+| `mqtt_port` | MQTT broker 端口，默认 `1883` |
+| `mqtt_topic` | MQTT 报警 topic，当前 `luckfox/security/events` |
+| `mqtt_client_id` | 板端 MQTT client id |
+| `device_id` | 报警 payload 内的设备 ID，当前 `luckfox-001` |
 
 ## runtime
 

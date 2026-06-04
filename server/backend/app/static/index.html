@@ -1,0 +1,190 @@
+<!doctype html>
+<!--
+  Luckfox AI Security — 报警管理 Web 页面
+
+  布局：
+    左侧：实时视频（WebRTC 或 HLS iframe）
+    右侧：报警事件列表（WebSocket 实时推送）
+
+  数据流：
+    1. 页面加载 → GET /api/config 获取视频播放地址
+    2. 页面加载 → GET /api/events 获取最近 30 条报警（snapshot）
+    3. WebSocket /ws/events → 接收新报警实时推送
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Luckfox AI Security</title>
+  <style>
+    /* 深色主题，两栏布局：左侧视频（1fr），右侧报警列表（420px） */
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #101214;
+      color: #eef2f3;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: minmax(520px, 1fr) 420px;
+      gap: 16px;
+      padding: 16px;
+      box-sizing: border-box;
+      background: #101214;
+    }
+    iframe {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border: 1px solid #2a3034;
+      background: #050607;
+    }
+    section {
+      border: 1px solid #2a3034;
+      background: #171a1d;
+      padding: 12px;
+    }
+    h1, h2 {
+      margin: 0 0 10px;
+      font-size: 16px;
+      font-weight: 650;
+    }
+    .meta {
+      color: #aab4bb;
+      font-size: 12px;
+      margin: 8px 0 0;
+    }
+    .events {
+      display: grid;
+      gap: 8px;
+      max-height: calc(100vh - 82px);
+      overflow: auto;
+    }
+    .event {
+      border: 1px solid #323940;
+      padding: 10px;
+      background: #1f2428;
+    }
+    .event strong {
+      display: inline-block;
+      min-width: 72px;
+    }
+    /* 窄屏时改为单列布局 */
+    @media (max-width: 960px) {
+      body {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- ====== 左侧：实时视频 ====== -->
+  <main>
+    <section>
+      <h1>实时视频</h1>
+      <iframe id="videoFrame" src="" scrolling="no" allow="autoplay; fullscreen"></iframe>
+      <p class="meta" id="videoMeta"></p>
+    </section>
+  </main>
+
+  <!-- ====== 右侧：报警事件列表 ====== -->
+  <aside>
+    <section>
+      <h2>实时报警</h2>
+      <div class="events" id="events"></div>
+    </section>
+  </aside>
+
+  <script>
+    // ============================================================
+    // 前端逻辑说明
+    //
+    // 1. configureVideo() : 从 API 读取 WebRTC/HLS 配置，设置 iframe src
+    // 2. loadSnapshot()   : 页面加载时拉取最近 30 条报警记录
+    // 3. connectEvents()  : 建立 WebSocket 连接，接收实时报警推送
+    // 4. renderEvent()    : 将一条报警事件渲染为 HTML 卡片
+    // ============================================================
+
+    const events = document.getElementById("events");
+
+    /**
+     * 从 /api/config 获取视频流播放地址，配置 iframe。
+     * 优先使用 WebRTC，URL 格式: <webrtc_base_url>/<stream_path>?controls=true&muted=true&autoplay=true
+     */
+    async function configureVideo() {
+      const response = await fetch("/api/config");
+      const config = await response.json();
+      const mediaHost = location.hostname;
+      const streamPath = config.stream_path || "luckfox0";
+      const baseUrl = config.webrtc_base_url || `http://${mediaHost}:8889`;
+      const videoUrl = `${baseUrl.replace(/\/$/, "")}/${streamPath}?controls=true&muted=true&autoplay=true`;
+      document.getElementById("videoFrame").src = videoUrl;
+      document.getElementById("videoMeta").textContent = `WebRTC: ${videoUrl}`;
+    }
+
+    /**
+     * 渲染一条报警事件卡片。
+     * 包含：设备 ID、时间、类别、置信度、检测框坐标、串口状态。
+     * 新事件插入列表顶部，最多保留 80 条。
+     */
+    function renderEvent(event) {
+      const bbox = event.bbox || {};
+      const item = document.createElement("div");
+      item.className = "event";
+      item.innerHTML = `
+        <div><strong>设备</strong>${event.device_id || ""}</div>
+        <div><strong>时间</strong>${event.event_time || ""}</div>
+        <div><strong>类别</strong>${event.label || ""}</div>
+        <div><strong>置信度</strong>${Number(event.score || 0).toFixed(3)}</div>
+        <div><strong>检测框</strong>x=${bbox.x ?? ""}, y=${bbox.y ?? ""}, w=${bbox.width ?? ""}, h=${bbox.height ?? ""}</div>
+        <div><strong>串口</strong>${event.serial_status || ""}</div>
+      `;
+      events.prepend(item);
+      while (events.children.length > 80) {
+        events.lastElementChild.remove();
+      }
+    }
+
+    /**
+     * 页面加载时通过 HTTP API 拉取最近 30 条报警记录。
+     * 按时间正序渲染（最早的在上方）。
+     */
+    async function loadSnapshot() {
+      const response = await fetch("/api/events?limit=30");
+      const data = await response.json();
+      data.reverse().forEach(renderEvent);
+    }
+
+    /**
+     * 建立 WebSocket 连接，接收实时报警推送。
+     *
+     * 消息类型：
+     *   - snapshot : 全量快照（连接时或重连后）
+     *   - alarm    : 单条新报警事件
+     *
+     * 断开后自动重连（1 秒延迟）。
+     */
+    function connectEvents() {
+      const wsProtocol = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${wsProtocol}://${location.host}/ws/events`);
+      ws.onmessage = (message) => {
+        const data = JSON.parse(message.data);
+        if (data.type === "snapshot") {
+          events.innerHTML = "";
+          data.events.reverse().forEach(renderEvent);
+        }
+        if (data.type === "alarm") {
+          renderEvent(data.event);
+        }
+      };
+      ws.onclose = () => setTimeout(connectEvents, 1000);
+    }
+
+    // ===== 页面初始化 =====
+    configureVideo();   // 配置视频播放
+    loadSnapshot();     // 加载已有事件
+    connectEvents();    // 连接 WebSocket
+  </script>
+</body>
+</html>

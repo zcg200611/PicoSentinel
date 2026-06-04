@@ -18,6 +18,8 @@ Makefile
 # Runtime output
 logs/
 app/logs/
+server/data/
+server/logs/
 test_images/results/*
 !test_images/results/README.md
 
@@ -39,6 +41,8 @@ toolchains/rv1106.cmake
 *.local
 *.bak
 *.tmp
+__pycache__/
+.venv/
 .vscode/
 .idea/
 
