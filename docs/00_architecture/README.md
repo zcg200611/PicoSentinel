@@ -1,6 +1,6 @@
 # 总体架构
 
-本项目按“板端检测层、上位服务器层、网页展示层”推进。当前已跑通 RV1106 板端摄像头、RKNN person 检测、RTSP 推流、HUD/检测框叠加、检测事件本地保存，以及 Linux 上位服务器 WebRTC/HLS 视频显示和 MQTT 报警网页展示。
+本项目按“板端检测层、上位服务器层、网页展示层”推进。当前已跑通 RV1106 板端摄像头、RKNN 推理、RTSP 推流、HUD/检测框叠加、检测事件本地保存，以及 Linux 上位服务器 WebRTC/HLS 视频显示和 MQTT 报警网页展示。person 检测已在板端验证正常；fire/smoke 的当前问题已收敛为训练图分布与 SC3336/rkaiq 摄像头输出分布不一致。
 
 ## 三层职责
 
@@ -49,7 +49,7 @@
 | `config.*` | 读取 ini 配置 | 增加参数校验和默认值说明 |
 | `runtime.*` | 串联主流程、异步推理、状态统计、HUD/框调度 | 告警事件去重和保存 |
 | `image_source.*` | 图片/V4L2/RKMPI VI 输入，rkaiq 3A 初始化 | 摄像头参数校验 |
-| `detector.*` | RKNN Runtime 推理 + YOLOv8 raw-head 后处理 | 接入 fire 自定义模型后更新类别映射 |
+| `detector.*` | RKNN Runtime 推理 + YOLOv8 raw-head 后处理 | 重新训练后的 fire/smoke 精度验证 |
 | `streamer.*` | H.264 VENC 编码 + RTSP/MJPEG 推流 | 长时间稳定性调优 |
 | `alarm.*` | 告警输出总入口 | 接入真实保存、GPIO、MQTT、音频播放 |
 
@@ -89,8 +89,9 @@ WebSocket: /ws/events
 
 ## 资源约束策略
 
-- 默认输入尺寸从 `320x320` 开始。
-- 当前只可靠检测 COCO `person`，`fire` 需要自定义模型。
+- 当前 person/fire/smoke 模型输入尺寸为 `320x320`。
+- 当前检测类别为 `fire`、`smoke` 和 `person`。
+- 当前稳定检出类别为 `person`；fire/smoke 需要板端摄像头域数据重新训练。
 - 主进程内使用后台异步推理任务，避免 `NV12→RGB` 和 RKNN 推理阻塞 30fps 推流主循环。
 - 告警图片、日志和 MQTT 上报都做限频，减少 eMMC 写入、数据库写入和误报风暴。
 - 板端只部署 `.rknn`、标签文件、可执行程序和配置文件，不放训练数据和大模型源文件。

@@ -70,7 +70,7 @@ find "$LUCKFOX_SDK_ROOT" -name '*g++' | grep -E 'rv1106|rockchip|uclibc|gnueabi'
 - 推流：RKMPI/VENC H.264 + Rockchip librtsp，VLC 地址 `rtsp://172.32.0.93:8554/live/0`。
 - 推理：RKNN Runtime 1.6.0，后台异步执行 `NV12→RGB → RKNN`。
 - 叠加：每帧绘制 `FPS/DET/ALM` HUD 和检测框。
-- 当前检测目标：COCO `person`，`fire` 需要自定义模型后接入。
+- 当前检测目标：`fire`、`smoke`、`person`，模型输入尺寸 `320x320`。
 
 后续继续记录：
 

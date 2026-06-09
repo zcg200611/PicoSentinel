@@ -8,7 +8,7 @@
 | --- | --- |
 | `path` | 板端 RKNN 模型路径 |
 | `labels` | 标签文件路径 |
-| `input_width` / `input_height` | 模型输入尺寸 `320x320` |
+| `input_width` / `input_height` | 模型输入尺寸，当前 person/fire/smoke 模型为 `320x320` |
 | `score_threshold` | 置信度阈值（当前 `0.51`） |
 | `nms_threshold` | NMS 阈值 |
 
@@ -44,9 +44,15 @@
 | `enable_save_image` | 是否保存检测事件图片 |
 | `save_dir` | 检测事件 JPEG 输出目录 |
 | `cooldown_seconds` | 图片保存冷却时间，当前 `3` 秒，避免连续写入 eMMC |
+| `enable_sample_image` | 是否保存摄像头域训练采样图片，默认关闭 |
+| `sample_dir` | 摄像头域训练采样 JPEG 输出目录 |
+| `sample_interval_seconds` | 训练采样间隔，当前 `5` 秒 |
 | `enable_gpio` | 是否启用 GPIO |
+| `gpio_chip` | GPIO character device，当前 `/dev/gpiochip1` |
+| `gpio_line` | GPIO line offset，当前 `0` |
+| `active_high` | 告警有效电平，当前 `false`，表示低电平点亮 LED |
 | `enable_mqtt` | 是否启用 MQTT |
-| `mqtt_host` | MQTT broker 地址，部署时填写 Linux 上位服务器 IP |
+| `mqtt_host` | MQTT broker 地址，当前 Windows Mosquitto `172.32.0.100` |
 | `mqtt_port` | MQTT broker 端口，默认 `1883` |
 | `mqtt_topic` | MQTT 报警 topic，当前 `luckfox/security/events` |
 | `mqtt_client_id` | 板端 MQTT client id |
@@ -59,7 +65,7 @@
 | `camera_max_frames` | `0` 表示不限帧，Ctrl-C 退出 |
 | `frame_interval_ms` | 帧间隔（0=不节流） |
 | `status_interval_frames` | 每隔多少帧输出一次状态 |
-| `detect_interval_frames` | 每隔多少帧运行一次检测 |
+| `detect_interval_frames` | 每隔多少帧尝试提交一次检测，当前 `1` 表示满速提交 |
 | `overlay_interval_frames` | HUD/检测框叠加间隔，当前 `1` 表示每帧叠加 |
 | `time_zone` | HUD 日期时间使用的进程时区，当前 `CST-8` |
 
@@ -80,7 +86,7 @@ fps = 30
 bitrate_kbps = 3072
 
 [runtime]
-detect_interval_frames = 5
+detect_interval_frames = 1
 overlay_interval_frames = 1
 time_zone = CST-8
 ```
@@ -89,4 +95,6 @@ time_zone = CST-8
 
 - RTSP 推流约 `29.97fps`。
 - `push/send_ok/get_ok/tx` 同步增长，推流零失败。
-- `detect_fps` 约 `2.8-3.0fps`，推理异步运行，不阻塞推流。
+- person/fire/smoke `320x320` 三类模型已收敛，`score_threshold = 0.51`。
+- 当前 M10 满速检测配置为 `detect_interval_frames = 1`。
+- deepseek 报告中的 `infer_ms = 228-238ms` 对应单路推理上限约 `4.2-4.4fps`，真实达到 `10fps` 需要把单次推理耗时压到 `100ms` 以内。

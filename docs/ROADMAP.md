@@ -1,5 +1,11 @@
 # 开发路线图
 
+## 当前快照（2026-06-09）
+
+- `M0` 到 `M9` 已完成：板端 30fps RTSP、异步 RKNN 推理、HUD/检测框、本地 JPEG、MQTT、GPIO、自启动、Linux 服务端 Web 页面均已跑通。
+- `M10` 暂停交接：person/fire/smoke 三类模型已接入，person 板端检测正常；fire/smoke 受训练图分布与 SC3336/rkaiq 摄像头输出分布不一致影响，当前未稳定检出。
+- 恢复项目时优先做 `M11`：采集板端摄像头域样本，重新训练或微调 `320x320` 三类模型，并用板端实拍样本重新做 RKNN INT8 校准。
+
 ## M0：工程基础
 
 - 初始化 Git 仓库。
@@ -30,7 +36,7 @@
   - 输出 `bbox_s8/cls_s8/bbox_s16/cls_s16/bbox_s32/cls_s32`。
 - C++ detector 完整实现：stb_image 加载 → bilinear resize + letterbox → INT8 输入 → RKNN 推理 → DFL 后处理 → NMS → 坐标反算。
 - 板端已交叉编译验证通过（ARM 32-bit, 294K, 链接 librknnmrt）。
-- 当前仅 COCO person（class 0）可检，fire 后续加自定义模型。
+- M3 当时仅 COCO person（class 0）可检；fire/smoke 后续已进入 M10 自定义模型阶段。
 
 ## M4：摄像头输入 ✅ (已完成)
 
@@ -80,27 +86,48 @@
 - `/api/config` 已返回 WebRTC 地址 `192.168.126.128:8889`，网页 `http://192.168.126.128:8000` 可访问。
 - 网页视频画面和报警列表已完成联调验证。
 
-## M9：板端 MQTT 上报 + GPIO + 自启动
+## M9：板端 MQTT 上报 + GPIO + 自启动 ✅ (已完成)
 
 - MQTT 上报代码已接入：板端直接用 MQTT 3.1.1 QoS0 发布 JSON，不依赖外部 MQTT C 库。
 - 当前联调配置已打开 `enable_mqtt`，`mqtt_host = 172.32.0.100`。
 - 板端检测到 `person` 后自动发布 MQTT，服务端入库并刷新网页已完成验证。
-- 接入 GPIO 告警并做板端验证。
-- 做 MQTT 断网/重连测试。
-- 接入 init.d 自启动。
-- 长时间运行测试，观察内存、CPU、eMMC 写入和网络重连。
+- 本地 GPIO 告警已验证：`/dev/gpiochip1` line `0`，低电平点亮 LED。
+- GPIO 脉冲已改为异步执行，开启 GPIO 后推流恢复 `30fps`。
+- MQTT 和 GPIO 同时触发互不干扰，无 `request failed` 或 `Device or resource busy`。
+- 开机启动 Wi-Fi 和程序的用户脚本已编写成功。
+- 后续长时间运行继续观察内存、CPU、eMMC 写入和网络重连。
 
-## M10：fire 自定义模型
+## M10：person/fire/smoke 三类模型与摄像头域问题 ⚠️ (暂停交接点)
 
-- 当前 RKNN 是 COCO YOLOv8n，只可靠检测 `person`。
-- `models/labels/security_labels.txt` 中 `fire` 是预留标签，当前后处理没有启用火焰类别。
-- 接入 fire 需要训练或导入包含 `fire` 类的模型，重新转换 RKNN，并按新类别 ID 更新后处理。
+- 已接入自训练 person/fire/smoke 三类 YOLOv8n。
+- 已裁剪为 6 路 raw-head ONNX，并转换 RV1106 INT8 RKNN。
+- 当前主线模型：`models/rknn/security_detect_320_normal_70.rknn`。
+- 当前类别顺序：`fire` (class 0), `smoke` (class 1), `person` (class 2)。
+- `NC1HWC2` 三类输出反量化越界已修复。
+- 后处理已改为按类别通道动态解析，不再硬编码 COCO `person`。
+- VLC/网页检测框左上角已叠加类别名。
+- 满速提交推理已接入：`detect_interval_frames = 1`。
+- 当前板端结果：
+  - `person` 已正常检出，板端验证 `score=0.919`。
+  - `fire/smoke` 经板端摄像头域后分数接近 0，原因已锁定为训练图分布与 SC3336/rkaiq 摄像头输出分布不一致。
+- 已新增摄像头域训练采样能力：
+  - `enable_sample_image`
+  - `sample_dir`
+  - `sample_interval_seconds`
 
-## M11：管理后台增强
+## M11：恢复后的模型数据闭环
+
+- 开启训练采样，采集板端 SC3336/rkaiq 输出后的真实画面。
+- 补充并标注 fire/smoke/person/negative 摄像头域样本。
+- 使用板端实拍样本重新训练或微调 `320x320` 三类模型。
+- 用板端实拍样本重新生成 RKNN INT8 校准集。
+- 复测 fire/smoke 召回率、误报率、多人检测、推理耗时和 30fps 推流稳定性。
+
+## M12：管理后台增强
 
 - 多设备管理。
 - 报警截图上传。
 - 录像回放。
 - 用户登录。
 - 远程配置阈值。
-- systemd 自启动。
+- systemd/init.d 自启动文档固化。

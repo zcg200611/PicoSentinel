@@ -1,0 +1,1 @@
+- [M10 模型结论](m10-model-conclusion.md) — person/fire/smoke 三类模型部署结论

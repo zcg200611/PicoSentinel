@@ -10,7 +10,7 @@
 4. 执行预处理。
 5. 调用 NPU 推理。
 6. 执行后处理。
-7. 输出 person 检测结果。
+7. 输出 fire/smoke 检测结果。
 8. RTSP/H.264 实时推流。
 9. 在推流画面上叠加 `FPS/DET/ALM` HUD 和检测框。
 10. 保存检测事件 JPEG，预留 GPIO、MQTT、喇叭声音播放接口。
@@ -33,7 +33,6 @@
 - `image_source.*`：封装单张图片输入，后续扩展摄像头输入。
 - `detector.*`：封装 RKNN 模型加载和推理。
 - `alarm.*`：统一处理保存图片、GPIO、MQTT、喇叭告警。
-- `gpio_alarm.*`：GPIO 输出控制。
 - `mqtt_alarm.*`：MQTT 上报。
 - `audio_alarm.*`：后期喇叭播放。
 
@@ -63,14 +62,16 @@ runtime.cpp
 | 摄像头输入（V4L2） | ✅ /dev/video11 NV12 采集 fallback | 当前主路径使用 VI |
 | 摄像头输入（VI） | ✅ rkaiq + RKMPI VI 硬件采集 | 当前使用中 |
 | rkaiq ISP 3A | ✅ AWB/AE/CCM 加载 SC3336 IQ | — |
-| RKNN 检测 | ✅ COCO person：rknn_init → preprocess → rknn_run → postprocess | fire 需自定义模型 |
+| RKNN 检测 | ✅ fire/smoke：rknn_init → preprocess → rknn_run → postprocess | 板端精度和耗时待复测 |
 | VENC H.264 编码 | ✅ gop=1 all-intra 硬件编码 | — |
 | RTSP 推流 | ✅ Rockchip librtsp，`576x324@30fps` | 长时间稳定性测试 |
 | MJPEG/HTTP | ✅ libjpeg NV12→JPEG 推流 | — |
 | 软件 WB 修正 | ✅ U/V 通道偏移修正（fallback 路径） | — |
 | HUD 显示 | ✅ FPS/DET/ALM，每帧叠加，画面不闪 | — |
 | 告警保存 | ✅ 保存带检测框和时间戳的 JPEG 图片到 `save_dir` | 后续云端上传 |
-| GPIO/MQTT/音频 | 预留接口 | 板端验证后逐个接入 |
+| GPIO | 已接入 | `/dev/gpiochip1` line `0`，低电平点亮 LED，异步脉冲待板端验证 |
+| MQTT | 已接入 | 发布到 `luckfox/security/events`，网页链路已验证 |
+| 音频 | 预留接口 | 板端接入扬声器后实现 |
 
 ## 目录说明
 

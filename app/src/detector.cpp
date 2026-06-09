@@ -45,7 +45,9 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <utility>
 
 #include <rknn_api.h>
@@ -65,9 +67,9 @@ extern "C" int rknn_mem_sync(rknn_context ctx, rknn_tensor_mem* mem, int directi
 
 namespace {
 
-constexpr int kCocoPersonClassId = 0;  // COCO 数据集中 "person" 的类别编号
 constexpr int kYolov8RegMax = 16;      // YOLOv8 DFL 的最大区间数（reg_max=16）
                                         // DFL 用 16 个 bin 来表示边界框的偏移量
+constexpr float kNeutralScoreEpsilon = 0.0001f;  // sigmoid(0)=0.5，低于此边界不作为有效检测
 
 // ---- 模型文件指纹（用于调试时确认模型版本） ----
 struct FileFingerprint {
@@ -117,6 +119,14 @@ bool is_implausible_person_box(float x1, float y1, float x2, float y2,
         return true;
     }
     return touches_edges && area_ratio > 0.78f && height_ratio > 0.92f;
+}
+
+std::string label_for_class(const std::vector<std::string>& labels, int class_id)
+{
+    if (class_id >= 0 && class_id < static_cast<int>(labels.size())) {
+        return labels[static_cast<size_t>(class_id)];
+    }
+    return "class_" + std::to_string(class_id);
 }
 
 // ---- 量化：把 uint8 像素值 (0~255) 转为 int8 (-128~127) ----
@@ -571,12 +581,12 @@ bool Detector::init_rknn()
 
 // ---- Letterbox 缩放：等比缩放 + 灰色填充 ----
 //
-// YOLO 模型要求固定尺寸输入（如 320x320），但输入图片比例各异。
+// YOLO 模型要求固定尺寸输入（当前 person/fire/smoke 模型为 320x320），但输入图片比例各异。
 // 直接拉伸会变形，影响检测精度。所以使用 letterbox：
 //   1. 按比例缩放，使长边 = 目标尺寸
 //   2. 用灰色 (rgb=114) 填充短边两侧
 //
-// 示例：413x579 的图 → 等比缩放 → 228x320 → 左右各填 46px 灰边 → 320x320
+// 示例：413x579 的图 → 等比缩放 → 灰边填充 → 模型输入尺寸
 //
 // 返回值 info 记录了缩放比例和填充量，后处理时需要用来反算原图坐标。
 //
@@ -780,24 +790,29 @@ std::vector<Detection> Detector::run_rknn_on_rgb(const uint8_t* rgb_data, int im
         if (info.storage_format == RKNN_TENSOR_NC1HWC2 && info.storage_c2 > 0) {
             // NC1HWC2 → NCHW 转换 + 反量化
             const int c1 = info.storage_c1;       // 通道块数（如 80ch → c1=5, c2=16）
-            const int h  = info.storage_height;
-            const int w  = info.storage_width;
+            const int storage_h = info.storage_height;
+            const int storage_w = info.storage_width;
             const int c2 = info.storage_c2;       // 每个块内的通道数
-            const int total_c = c1 * c2;           // 总通道数 = info.channels
+            const int storage_channels = c1 * c2; // 含 NC1HWC2 对齐填充的物理通道数
+            const int logical_channels = std::min(info.channels, storage_channels);
+            const int logical_h = std::min(info.height, storage_h);
+            const int logical_w = std::min(info.width, storage_w);
+            const int zp = info.storage_scale > 0.0f ? info.storage_zero_point : info.zero_point;
+            const float scale = info.storage_scale > 0.0f ? info.storage_scale : info.scale;
 
-            for (int c = 0; c < total_c; ++c) {
+            for (int c = 0; c < logical_channels; ++c) {
                 const int c1_idx = c / c2;        // C1 索引（0~4）
                 const int c2_idx = c % c2;        // C2 索引（0~15）
-                for (int y = 0; y < h; ++y) {
-                    for (int x = 0; x < w; ++x) {
+                for (int y = 0; y < logical_h; ++y) {
+                    for (int x = 0; x < logical_w; ++x) {
                         // NC1HWC2 源偏移: [c1][y][x][c2]
-                        const size_t src_idx = (static_cast<size_t>(c1_idx) * h * w * c2)
-                                             + (static_cast<size_t>(y) * w * c2)
+                        const size_t src_idx = (static_cast<size_t>(c1_idx) * storage_h * storage_w * c2)
+                                             + (static_cast<size_t>(y) * storage_w * c2)
                                              + (static_cast<size_t>(x) * c2)
                                              + c2_idx;
                         // NCHW 目标偏移: [c][y][x]
-                        const size_t dst_idx = (static_cast<size_t>(c) * h + y) * w + x;
-                        values[dst_idx] = (static_cast<int>(src[src_idx]) - info.zero_point) * info.scale;
+                        const size_t dst_idx = (static_cast<size_t>(c) * info.height + y) * info.width + x;
+                        values[dst_idx] = (static_cast<int>(src[src_idx]) - zp) * scale;
                     }
                 }
             }
@@ -864,15 +879,14 @@ float Detector::raw_output_at(const float* output, const OutputTensorInfo& info,
 // ============================================================================
 //
 // YOLOv8 的检测头在 3 个尺度上预测：
-//   P3 (stride=8)：  40×40 网格 = 1600 个预测
-//   P4 (stride=16)： 20×20 网格 = 400  个预测
-//   P5 (stride=32)： 10×10 网格 = 100  个预测
-//   总计：2100 个预测
+//   P3 (stride=8)
+//   P4 (stride=16)
+//   P5 (stride=32)
 //
 // 每个尺度输出 2 个张量：
 //   box[i]：边界框特征，通道数 = reg_max × 4 = 16 × 4 = 64
 //           64 个值被分成 4 组（左、上、右、下），每组 16 个 bin
-//   cls[i]：类别分数（logit），通道数 = 类别数（COCO = 80）
+//   cls[i]：类别分数（logit），通道数 = 模型类别数
 //
 // DFL（Distribution Focal Loss）解码：
 //   边界框的每一边（left, top, right, bottom）用 16 个 bin 表示。
@@ -884,6 +898,11 @@ float Detector::raw_output_at(const float* output, const OutputTensorInfo& info,
 //   softmax 实现使用了 max-logit 减法技巧以避免数值溢出：
 //     softmax(x_i) = exp(x_i - max_x) / Σ exp(x_j - max_x)
 //     offset = Σ(softmax(x_i) × i)
+//
+// 类别顺序（由 models/labels/security_labels.txt 定义）：
+//   0 = fire, 1 = smoke, 2 = person
+// 对应 ONNX metadata names = {0: 'fire', 1: 'smoke', 2: 'person'}
+// 后处理动态读取 cls_info.channels 个类别，不做硬编码假设。
 //
 std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const float*>& outputs,
                                                        int orig_w, int orig_h,
@@ -897,6 +916,8 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
     // YOLOv8 三个检测尺度对应的下采样倍率
     const int strides[3] = {8, 16, 32};
     std::vector<Box> candidates;
+    static int raw_head_debug_reports = 0;
+    const bool log_raw_head_stats = raw_head_debug_reports < 6;
 
     // ---- 遍历三个尺度 ----
     for (int scale_index = 0; scale_index < 3; ++scale_index) {
@@ -909,7 +930,7 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
 
         if (!box_output || !cls_output) continue;
 
-        if (box_info.channels != kYolov8RegMax * 4 || cls_info.channels <= kCocoPersonClassId) {
+        if (box_info.channels != kYolov8RegMax * 4 || cls_info.channels <= 0) {
             std::cerr << "unexpected raw head shape at scale " << scale_index << '\n';
             continue;
         }
@@ -917,16 +938,58 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
         const int grid_h = box_info.height;
         const int grid_w = box_info.width;
         const int stride = strides[scale_index];
+        std::vector<float> class_logit_max(static_cast<size_t>(cls_info.channels),
+                                           -std::numeric_limits<float>::infinity());
+        std::vector<float> class_score_max(static_cast<size_t>(cls_info.channels), 0.0f);
+        std::vector<double> class_score_sum(static_cast<size_t>(cls_info.channels), 0.0);
+        std::vector<int> class_score_ge_025(static_cast<size_t>(cls_info.channels), 0);
+        std::vector<int> class_score_ge_threshold(static_cast<size_t>(cls_info.channels), 0);
+        std::vector<int> class_best_count(static_cast<size_t>(cls_info.channels), 0);
+        int neutral_best_scores = 0;
+        int scale_candidates = 0;
 
         // ---- 遍历该尺度的每个网格位置 ----
         for (int y = 0; y < grid_h; ++y) {
             for (int x = 0; x < grid_w; ++x) {
 
-                // 只检测 person（class 0）
-                const float person_logit = raw_output_at(cls_output, cls_info, kCocoPersonClassId, y, x);
-                const float score = sigmoid(person_logit);
+                int best_class_id = 0;
+                float class0_logit = raw_output_at(cls_output, cls_info, 0, y, x);
+                float best_score = sigmoid(class0_logit);
+                class_logit_max[0] = std::max(class_logit_max[0], class0_logit);
+                class_score_max[0] = std::max(class_score_max[0], best_score);
+                class_score_sum[0] += best_score;
+                if (best_score >= 0.25f) {
+                    ++class_score_ge_025[0];
+                }
+                if (best_score >= config_.score_threshold) {
+                    ++class_score_ge_threshold[0];
+                }
+                for (int class_id = 1; class_id < cls_info.channels; ++class_id) {
+                    const float logit = raw_output_at(cls_output, cls_info, class_id, y, x);
+                    const float score = sigmoid(logit);
+                    class_logit_max[static_cast<size_t>(class_id)] =
+                        std::max(class_logit_max[static_cast<size_t>(class_id)], logit);
+                    class_score_max[static_cast<size_t>(class_id)] =
+                        std::max(class_score_max[static_cast<size_t>(class_id)], score);
+                    class_score_sum[static_cast<size_t>(class_id)] += score;
+                    if (score >= 0.25f) {
+                        ++class_score_ge_025[static_cast<size_t>(class_id)];
+                    }
+                    if (score >= config_.score_threshold) {
+                        ++class_score_ge_threshold[static_cast<size_t>(class_id)];
+                    }
+                    if (score > best_score) {
+                        best_score = score;
+                        best_class_id = class_id;
+                    }
+                }
+                ++class_best_count[static_cast<size_t>(best_class_id)];
 
-                if (score < config_.score_threshold) continue;
+                if (best_score <= 0.5f + kNeutralScoreEpsilon) {
+                    ++neutral_best_scores;
+                    continue;
+                }
+                if (best_score < config_.score_threshold) continue;
 
                 // ---- DFL 解码：把 64 个框特征变成 4 个边界距离 ----
                 //   64 通道 = 4 边 × 16 bin，每边独立做 softmax + 加权和
@@ -984,14 +1047,66 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
 
                 // 丢弃无效框（面积为零或负数）
                 if (x2 <= x1 || y2 <= y1) continue;
-                if (is_implausible_person_box(x1, y1, x2, y2, orig_w, orig_h)) {
+                const std::string label = label_for_class(labels_, best_class_id);
+                if (label == "person" && is_implausible_person_box(x1, y1, x2, y2, orig_w, orig_h)) {
                     continue;
                 }
 
-                candidates.push_back({x1, y1, x2, y2, score, kCocoPersonClassId});
+                candidates.push_back({x1, y1, x2, y2, best_score, best_class_id});
+                ++scale_candidates;
             }
         }
 
+        // ---- raw head 诊断日志（仅前 6 次推理打印） ----
+        //
+        // 指标说明（用于排查 fire/smoke/person 检出问题）：
+        //
+        //   neutral_best  : 最高类分数 ≤ 0.5 的网格数（全为背景则 = 总网格数）
+        //   candidates    : 通过初步筛选后进入 DFL 解码的候选框数
+        //   *_logit_max   : 该类在该尺度下的最大 logit
+        //   *_score_max   : 该类最大 sigmoid(logit)，0.5=logit=0 决策边界
+        //   *_score_mean  : 该类在所有网格的平均 sigmoid 分数
+        //   *_score_ge_025: 该类分数 > 0.25 的网格数
+        //   *_score_ge_threshold: 该类分数 > config_.score_threshold 的网格数
+        //   *_best_count  : 该类成为该网格最佳类别的次数
+        //
+        // 注意：ONNX 对原始训练图产生正 logit（如 fire=0.743），
+        // 但经过 SC3336 ISP 管道（AWB/CCM/降噪）后的画面可能使 logit 全部转负。
+        // 详见 PROJECT_LOG.md 2026-06-09 "ISP 管道导致 fire/smoke 检测失效"。
+        // ==================================================================
+        if (log_raw_head_stats) {
+            const std::streamsize old_precision = std::cout.precision();
+            const std::ios::fmtflags old_flags = std::cout.flags();
+            const int grid_points = grid_h * grid_w;
+            std::cout << std::fixed << std::setprecision(6);
+            std::cout << "raw head scale " << scale_index
+                      << " stride=" << stride
+                      << " neutral_best=" << neutral_best_scores
+                      << " candidates=" << scale_candidates;
+            for (int class_id = 0; class_id < cls_info.channels; ++class_id) {
+                const double score_mean = grid_points > 0
+                    ? class_score_sum[static_cast<size_t>(class_id)] / grid_points
+                    : 0.0;
+                std::cout << " " << label_for_class(labels_, class_id)
+                          << "_logit_max=" << class_logit_max[static_cast<size_t>(class_id)]
+                          << " " << label_for_class(labels_, class_id)
+                          << "_score_max=" << class_score_max[static_cast<size_t>(class_id)]
+                          << " " << label_for_class(labels_, class_id)
+                          << "_score_mean=" << score_mean
+                          << " " << label_for_class(labels_, class_id)
+                          << "_score_ge_025=" << class_score_ge_025[static_cast<size_t>(class_id)]
+                          << " " << label_for_class(labels_, class_id)
+                          << "_score_ge_threshold=" << class_score_ge_threshold[static_cast<size_t>(class_id)]
+                          << " " << label_for_class(labels_, class_id)
+                          << "_best_count=" << class_best_count[static_cast<size_t>(class_id)];
+            }
+            std::cout << '\n';
+            std::cout.precision(old_precision);
+            std::cout.flags(old_flags);
+        }
+    }
+    if (log_raw_head_stats) {
+        ++raw_head_debug_reports;
     }
 
     // ---- NMS：合并所有尺度的候选框，去除重叠框 ----
@@ -1000,7 +1115,7 @@ std::vector<Detection> Detector::postprocess_raw_heads(const std::vector<const f
     std::vector<Detection> result;
     for (const auto& box : kept) {
         Detection det;
-        det.label = labels_.empty() ? "person" : labels_[0];
+        det.label = label_for_class(labels_, box.class_id);
         det.score = box.score;
         det.x = static_cast<int>(box.x1);
         det.y = static_cast<int>(box.y1);
@@ -1054,13 +1169,15 @@ std::vector<Detection> Detector::postprocess(const float* output,
         float bw = output[2 * num_pred + i];  // 宽度（归一化）
         float bh = output[3 * num_pred + i];  // 高度（归一化）
 
-        if (kCocoPersonClassId >= num_classes_out) {
-            std::cerr << "person class is not present in model output\n";
-            break;
+        int best_class_id = 0;
+        float best_score = output[4 * num_pred + i];
+        for (int class_id = 1; class_id < num_classes_out; ++class_id) {
+            const float score = output[(4 + class_id) * num_pred + i];
+            if (score > best_score) {
+                best_score = score;
+                best_class_id = class_id;
+            }
         }
-
-        // 只检测 person（COCO class 0），避免 COCO 其他 79 类被误判
-        const float best_score = output[(4 + kCocoPersonClassId) * num_pred + i];
         if (best_score < config_.score_threshold)
             continue;
 
@@ -1085,11 +1202,12 @@ std::vector<Detection> Detector::postprocess(const float* output,
         y2 = clamp(y2, 0.f, static_cast<float>(orig_h) - 1.f);
 
         if (x2 <= x1 || y2 <= y1) continue;
-        if (is_implausible_person_box(x1, y1, x2, y2, orig_w, orig_h)) {
+        const std::string label = label_for_class(labels_, best_class_id);
+        if (label == "person" && is_implausible_person_box(x1, y1, x2, y2, orig_w, orig_h)) {
             continue;
         }
 
-        candidates.push_back({x1, y1, x2, y2, best_score, kCocoPersonClassId});
+        candidates.push_back({x1, y1, x2, y2, best_score, best_class_id});
     }
 
     // NMS 去重
@@ -1104,11 +1222,7 @@ std::vector<Detection> Detector::postprocess(const float* output,
         det.width  = static_cast<int>(box.x2 - box.x1);
         det.height = static_cast<int>(box.y2 - box.y1);
 
-        if (box.class_id == kCocoPersonClassId && !labels_.empty()) {
-            det.label = labels_[box.class_id];
-        } else {
-            det.label = "person";
-        }
+        det.label = label_for_class(labels_, box.class_id);
         result.push_back(det);
     }
 

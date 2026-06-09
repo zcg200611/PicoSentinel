@@ -74,6 +74,20 @@ SC3336 sensor (SBGGR10_1X10/2304x1296)
 | 推流路径 | VI 原生帧 → Y 平面 HUD/框 → VENC → RTSP |
 | RTSP 地址 | `rtsp://172.32.0.93:8554/live/0` |
 
+## GPIO 告警
+
+当前本地告警验证接线：
+
+| 项目 | 当前值 |
+| --- | --- |
+| 输出设备 | `/dev/gpiochip1` |
+| 输出 line offset | `0` |
+| 外设 | LED |
+| 有效电平 | 低电平点亮，`active_high = false` |
+| 程序行为 | 检测到目标后异步输出 200ms 告警脉冲 |
+
+代码使用 Linux GPIO character device ioctl 请求单条 line，不依赖 `libgpiod`。当前板端验证 `GPIO32` 对应 `/dev/gpiochip1` line `0`。GPIO 脉冲在线程中异步执行，避免 200ms 脉冲阻塞 30fps 推流主循环。
+
 ## I2C 设备
 
 | 设备 | 总线 | 地址 | 用途 |

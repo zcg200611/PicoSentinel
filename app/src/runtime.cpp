@@ -116,6 +116,9 @@ void consume_detection_result(const AsyncDetectionResult& result,
     last_detections = result.detections;
     last_infer_ms = result.infer_ms;
     ++detected_frames;
+    alarm.handle_sample_frame(result.source, result.rgb.data(),
+                              result.width, result.height,
+                              result.frame_index, result.sequence);
 
     if (result.detections.empty()) {
         return;
@@ -127,7 +130,8 @@ void consume_detection_result(const AsyncDetectionResult& result,
               << " infer_ms=" << std::fixed << std::setprecision(2)
               << result.infer_ms << '\n';
     for (const auto& det : result.detections) {
-        std::cout << "  " << det.label << " score=" << det.score
+        std::cout << "  " << det.label << " score=" << std::fixed << std::setprecision(6)
+                  << det.score
                   << " box=(" << det.x << "," << det.y
                   << " " << det.width << "x" << det.height << ")\n";
     }
@@ -179,6 +183,9 @@ void draw_inference_overlay(uint8_t* nv12, int width, int height, int stride,
     for (const auto& det : detections) {
         draw_rect_nv12(nv12, width, height, stride,
                        det.x, det.y, det.width, det.height, 255, 2);
+        const int label_y = det.y >= 14 ? det.y - 12 : det.y + 3;
+        draw_text_nv12(nv12, width, height, stride,
+                       std::max(0, det.x), label_y, det.label, 235, 2);
     }
     draw_text_nv12(nv12, width, height, stride, 8, 8, hud, 235, 2);
 
@@ -275,7 +282,8 @@ int SecurityTerminalApp::run_image_mode()
     const auto detections = detector.detect_image(frame.source);
     std::cout << "detections: " << detections.size() << " objects\n";
     for (const auto& det : detections) {
-        std::cout << "  " << det.label << " score=" << det.score
+        std::cout << "  " << det.label << " score=" << std::fixed << std::setprecision(6)
+                  << det.score
                   << " box=(" << det.x << "," << det.y
                   << " " << det.width << "x" << det.height << ")\n";
     }
@@ -436,6 +444,7 @@ int SecurityTerminalApp::run_camera_mode()
         const double elapsed_s = std::chrono::duration<double>(status_now - loop_start).count();
         loop_fps = elapsed_s > 0.0 ? processed_frames / elapsed_s : 0.0;
         const double detect_fps = elapsed_s > 0.0 ? detected_frames / elapsed_s : 0.0;
+        const double infer_limit_fps = last_infer_ms > 0.0 ? 1000.0 / last_infer_ms : 0.0;
         const double frame_ms = std::chrono::duration<double, std::milli>(status_now - frame_start).count();
         if (processed_frames == 1 || processed_frames % status_interval == 0 ||
             detection_completed_this_loop) {
@@ -446,6 +455,7 @@ int SecurityTerminalApp::run_camera_mode()
                       << " fps=" << loop_fps
                       << " detect_fps=" << detect_fps
                       << " infer_ms=" << last_infer_ms
+                      << " infer_limit_fps=" << infer_limit_fps
                       << " frame_ms=" << frame_ms
                       << '\n';
         }

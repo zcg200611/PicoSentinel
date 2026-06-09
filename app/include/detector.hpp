@@ -26,7 +26,7 @@ struct Detection {
 struct Box {
     float x1, y1, x2, y2;  // 左上角 (x1,y1) 和右下角 (x2,y2) 坐标
     float score;             // 置信度
-    int class_id;            // 类别编号（如 COCO 中 person=0）
+    int class_id;            // 类别编号（如 fire=0, smoke=1）
 };
 
 // 记录 RKNN 模型输出张量的完整描述信息

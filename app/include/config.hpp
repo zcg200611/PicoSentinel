@@ -37,9 +37,13 @@ struct AlarmConfig {
     std::string save_dir;           // 告警图片保存目录
     int cooldown_seconds = 3;       // 保存冷却（秒），避免刷爆 eMMC
 
+    bool enable_sample_image = false;    // 是否保存训练采样 JPEG
+    std::string sample_dir;              // 训练采样图片保存目录
+    int sample_interval_seconds = 5;     // 采样间隔（秒）
+
     bool enable_gpio = false;       // 是否启用 GPIO 输出
     std::string gpio_chip = "/dev/gpiochip0";  // GPIO 芯片设备
-    int gpio_line = 0;              // GPIO 引脚号
+    int gpio_line = 0;              // GPIO line offset
     bool active_high = true;        // 高电平有效
 
     bool enable_mqtt = false;       // 是否启用 MQTT 发布

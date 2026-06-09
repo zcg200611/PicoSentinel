@@ -5,7 +5,8 @@
  * 本文件负责检测到目标后的所有反应动作：
  *   1. 保存告警 JPEG 图片（带检测框和时间戳水印）
  *   2. 通过 TCP 直连发送 MQTT 消息到 mosquitto broker
- *   3. GPIO 输出和音频播放（预留占位）
+ *   3. GPIO 输出
+ *   4. 音频播放（预留占位）
  *
  * MQTT 实现说明：
  *   不依赖任何 MQTT 客户端库，直接通过 TCP socket 构建 MQTT 3.1.1 报文。
@@ -16,22 +17,28 @@
 #include "alarm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <fcntl.h>
 #include <iostream>
 #include <iomanip>
 #include <sstream>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include <arpa/inet.h>
+#include <linux/gpio.h>
 #include <netdb.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <jpeglib.h>
@@ -138,6 +145,24 @@ std::string build_event_path(const std::string& save_dir, int frame_index, uint3
         path << '/';
     }
     path << "event_" << event_timestamp()
+         << "_frame" << frame_index
+         << "_seq" << sequence
+         << ".jpg";
+    return path.str();
+}
+
+/**
+ * 构建训练采样图片的保存路径。
+ * 格式：{sample_dir}/sample_{时间戳}_frame{帧号}_seq{序号}.jpg
+ */
+std::string build_sample_path(const std::string& sample_dir, int frame_index, uint32_t sequence)
+{
+    std::ostringstream path;
+    path << sample_dir;
+    if (!sample_dir.empty() && sample_dir.back() != '/') {
+        path << '/';
+    }
+    path << "sample_" << event_timestamp()
          << "_frame" << frame_index
          << "_seq" << sequence
          << ".jpg";
@@ -430,6 +455,16 @@ const char* glyph_3x5(char ch, int row)
     case '7': { static const char* g[] = {"111", "001", "010", "010", "010"}; return g[row]; }
     case '8': { static const char* g[] = {"111", "101", "111", "101", "111"}; return g[row]; }
     case '9': { static const char* g[] = {"111", "101", "111", "001", "111"}; return g[row]; }
+    case 'E': { static const char* g[] = {"111", "100", "110", "100", "111"}; return g[row]; }
+    case 'F': { static const char* g[] = {"111", "100", "110", "100", "100"}; return g[row]; }
+    case 'I': { static const char* g[] = {"111", "010", "010", "010", "111"}; return g[row]; }
+    case 'K': { static const char* g[] = {"101", "101", "110", "101", "101"}; return g[row]; }
+    case 'M': { static const char* g[] = {"101", "111", "111", "101", "101"}; return g[row]; }
+    case 'N': { static const char* g[] = {"101", "111", "111", "111", "101"}; return g[row]; }
+    case 'O': { static const char* g[] = {"111", "101", "101", "101", "111"}; return g[row]; }
+    case 'P': { static const char* g[] = {"111", "101", "111", "100", "100"}; return g[row]; }
+    case 'R': { static const char* g[] = {"110", "101", "110", "101", "101"}; return g[row]; }
+    case 'S': { static const char* g[] = {"111", "100", "111", "001", "111"}; return g[row]; }
     case '.': { static const char* g[] = {"000", "000", "000", "000", "010"}; return g[row]; }
     case ':': { static const char* g[] = {"000", "010", "000", "010", "000"}; return g[row]; }
     default:  { static const char* g[] = {"000", "000", "000", "000", "000"}; return g[row]; }
@@ -465,6 +500,9 @@ void draw_rgb_text(std::vector<uint8_t>& rgb, int width, int height,
     const int advance = 4 * scale;
     int cursor_x = x;
     for (char ch : text) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
         for (int row = 0; row < 5; ++row) {
             const char* bits = glyph_3x5(ch, row);
             for (int col = 0; col < 3; ++col) {
@@ -656,6 +694,38 @@ void AlarmManager::handle_frame_event(const std::string& source_image,
     }
 }
 
+void AlarmManager::handle_sample_frame(const std::string& source_image,
+                                       const uint8_t* rgb_data,
+                                       int width,
+                                       int height,
+                                       int frame_index,
+                                       uint32_t sequence)
+{
+    if (!config_.enable_sample_image) {
+        return;
+    }
+    if (!should_save_sample()) {
+        return;
+    }
+    if (!rgb_data || width <= 0 || height <= 0) {
+        std::cerr << "skip sample image save: invalid RGB frame from "
+                  << source_image << '\n';
+        return;
+    }
+    if (!ensure_directory(config_.sample_dir)) {
+        return;
+    }
+
+    std::vector<uint8_t> frame(rgb_data, rgb_data + static_cast<size_t>(width) * height * 3);
+    const std::string output_path = build_sample_path(config_.sample_dir, frame_index, sequence);
+    if (write_rgb_jpeg(output_path, frame, width, height, 90)) {
+        last_sample_time_ = std::chrono::steady_clock::now();
+        has_last_sample_time_ = true;
+        std::cout << "saved sample image: " << output_path
+                  << " size=" << width << "x" << height << '\n';
+    }
+}
+
 // ============================================================
 // 告警图片保存
 // ============================================================
@@ -721,6 +791,8 @@ void AlarmManager::save_event_image(const std::string& source_image,
     std::vector<uint8_t> marked(rgb_data, rgb_data + static_cast<size_t>(width) * height * 3);
     for (const auto& det : detections) {
         draw_rgb_rect(marked, width, height, det.x, det.y, det.width, det.height);
+        const int label_y = det.y >= 14 ? det.y - 12 : det.y + 3;
+        draw_rgb_text(marked, width, height, std::max(0, det.x), label_y, det.label, 2);
     }
     draw_event_timestamp(marked, width, height);
 
@@ -757,14 +829,109 @@ bool AlarmManager::should_save_event()
     return true;
 }
 
+bool AlarmManager::should_save_sample()
+{
+    if (config_.sample_interval_seconds <= 0) {
+        return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (has_last_sample_time_) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            now - last_sample_time_).count();
+        if (elapsed < config_.sample_interval_seconds) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ============================================================
 // GPIO / MQTT / 音频
 // ============================================================
 
-/** GPIO 告警输出（当前为占位，实际接线后实现） */
+/** GPIO 告警输出：按 active_high 配置输出一个短脉冲 */
 void AlarmManager::trigger_gpio()
 {
-    std::cout << "GPIO alarm placeholder: " << config_.gpio_chip << " line " << config_.gpio_line << '\n';
+    constexpr int kGpioPulseMs = 200;
+    static std::atomic_bool pulse_running{false};
+
+    const std::string gpio_chip = config_.gpio_chip;
+    const int gpio_line = config_.gpio_line;
+    const bool active_high = config_.active_high;
+
+    if (gpio_chip.empty() || gpio_line < 0) {
+        std::cerr << "GPIO alarm skipped: invalid config chip=" << gpio_chip
+                  << " line=" << gpio_line << '\n';
+        return;
+    }
+
+    bool expected = false;
+    if (!pulse_running.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    try {
+        std::thread([gpio_chip, gpio_line, active_high]() {
+            struct PulseGuard {
+                std::atomic_bool& running;
+                ~PulseGuard() { running.store(false); }
+            } guard{pulse_running};
+
+            const int chip_fd = ::open(gpio_chip.c_str(), O_RDONLY | O_CLOEXEC);
+            if (chip_fd < 0) {
+                std::cerr << "GPIO alarm open failed: " << gpio_chip
+                          << " error=" << std::strerror(errno) << '\n';
+                return;
+            }
+
+            const uint8_t active_value = active_high ? 1 : 0;
+            const uint8_t inactive_value = active_high ? 0 : 1;
+
+            gpiohandle_request request{};
+            request.lineoffsets[0] = static_cast<uint32_t>(gpio_line);
+            request.flags = GPIOHANDLE_REQUEST_OUTPUT;
+            request.lines = 1;
+            request.default_values[0] = active_value;
+            std::snprintf(request.consumer_label, sizeof(request.consumer_label), "luckfox-alarm");
+
+            if (::ioctl(chip_fd, GPIO_GET_LINEHANDLE_IOCTL, &request) < 0) {
+                std::cerr << "GPIO alarm request failed: " << gpio_chip
+                          << " line=" << gpio_line
+                          << " active_high=" << (active_high ? "true" : "false")
+                          << " error=" << std::strerror(errno) << '\n';
+                ::close(chip_fd);
+                return;
+            }
+
+            ::usleep(kGpioPulseMs * 1000);
+
+            gpiohandle_data data{};
+            data.values[0] = inactive_value;
+            if (::ioctl(request.fd, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data) < 0) {
+                std::cerr << "GPIO alarm reset failed: " << gpio_chip
+                          << " line=" << gpio_line
+                          << " error=" << std::strerror(errno) << '\n';
+            }
+
+            ::close(request.fd);
+            ::close(chip_fd);
+
+            std::cout << "GPIO alarm pulse: " << gpio_chip
+                      << " line=" << gpio_line
+                      << " active_high=" << (active_high ? "true" : "false")
+                      << " pulse_ms=" << kGpioPulseMs << '\n';
+        }).detach();
+    } catch (const std::system_error& error) {
+        pulse_running.store(false);
+        std::cerr << "GPIO alarm thread failed: " << error.what() << '\n';
+        return;
+    }
+
+    std::cout << "GPIO alarm pulse scheduled: " << gpio_chip
+              << " line=" << gpio_line
+              << " active_high=" << (active_high ? "true" : "false")
+              << " pulse_ms=" << kGpioPulseMs << '\n';
 }
 
 /**
@@ -774,7 +941,7 @@ void AlarmManager::trigger_gpio()
  * {
  *   "device_id": "luckfox-001",
  *   "event_time": "2026-06-04T17:51:20+08:00",
- *   "label": "person",
+ *   "label": "fire",
  *   "score": 0.85,
  *   "bbox": {"x": 0, "y": 0, "width": 313, "height": 323},
  *   "frame_index": 6985,

@@ -53,7 +53,7 @@ sh scripts/host/build_rv1106.sh
 - RKMPI/VENC H.264 推流：`fps=30`，`bitrate_kbps=3072`。
 - RKNN 推理：后台异步执行，不阻塞推流主循环。
 - HUD/检测框：每帧叠加，30fps 下画面不闪。
-- 检测类别：当前模型实际使用 COCO `person`；`fire` 需要替换或训练自定义 RKNN 模型。
+- 检测类别：当前模型实际使用 `fire`、`smoke`、`person`；输入尺寸 `320x320`。
 
 ## CMake 编译说明
 

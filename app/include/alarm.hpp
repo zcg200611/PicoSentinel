@@ -7,7 +7,7 @@
  *   - 告警事件触发（检测到目标时调用）
  *   - 告警图片保存（JPEG，带检测框和时间戳）
  *   - MQTT 消息发布（通过板端 TCP 直连 mosquitto）
- *   - GPIO 输出预留
+ *   - GPIO 输出
  *   - 音频播放预留
  *
  * 使用方式（runtime.cpp 中）：
@@ -46,6 +46,14 @@ public:
                             int frame_index,
                             uint32_t sequence);
 
+    /** 保存摄像头域训练采样帧；不画框、不加水印 */
+    void handle_sample_frame(const std::string& source_image,
+                             const uint8_t* rgb_data,
+                             int width,
+                             int height,
+                             int frame_index,
+                             uint32_t sequence);
+
 private:
     /** 按时间 + 帧号生成保存路径：event_{时间}_frame{序号}_seq{序号}.jpg */
     std::string save_event_image(const std::string& source_image);
@@ -62,7 +70,10 @@ private:
     /** 检查是否需要保存（cooldown_seconds 冷却检查）*/
     bool should_save_event();
 
-    /** GPIO 告警输出（当前为占位，仅打印日志）*/
+    /** 检查是否需要保存训练采样帧 */
+    bool should_save_sample();
+
+    /** GPIO 告警输出：按 active_high 输出短脉冲 */
     void trigger_gpio();
 
     /**
@@ -83,5 +94,7 @@ private:
     AlarmConfig config_;                        // 告警配置（保存路径、MQTT 地址等）
     std::chrono::steady_clock::time_point last_save_time_{};  // 上次保存时间（用于冷却）
     bool has_last_save_time_ = false;           // 是否有上次保存时间
+    std::chrono::steady_clock::time_point last_sample_time_{};  // 上次训练采样时间
+    bool has_last_sample_time_ = false;         // 是否有上次训练采样时间
     std::string last_saved_image_path_;          // 上次保存的文件路径（MQTT 消息中引用）
 };

@@ -774,9 +774,13 @@ const char* glyph_3x5(char ch, int row)
     case 'D': { static const char* g[] = {"110", "101", "101", "101", "110"}; return g[row]; }
     case 'E': { static const char* g[] = {"111", "100", "110", "100", "111"}; return g[row]; }
     case 'F': { static const char* g[] = {"111", "100", "110", "100", "100"}; return g[row]; }
+    case 'I': { static const char* g[] = {"111", "010", "010", "010", "111"}; return g[row]; }
+    case 'K': { static const char* g[] = {"101", "101", "110", "101", "101"}; return g[row]; }
     case 'M': { static const char* g[] = {"101", "111", "111", "101", "101"}; return g[row]; }
+    case 'N': { static const char* g[] = {"101", "111", "111", "111", "101"}; return g[row]; }
     case 'O': { static const char* g[] = {"111", "101", "101", "101", "111"}; return g[row]; }
     case 'P': { static const char* g[] = {"111", "101", "111", "100", "100"}; return g[row]; }
+    case 'R': { static const char* g[] = {"110", "101", "110", "101", "101"}; return g[row]; }
     case 'S': { static const char* g[] = {"111", "100", "111", "001", "111"}; return g[row]; }
     case 'T': { static const char* g[] = {"111", "010", "010", "010", "010"}; return g[row]; }
     case 'W': { static const char* g[] = {"101", "101", "111", "111", "101"}; return g[row]; }

@@ -15,7 +15,8 @@ YOLOv8 ONNX → RKNN 模型转换脚本（目标平台：RV1106 / Luckfox Pico U
 用法：
   python onnx_to_rknn.py yolov8n.onnx                        # 自动检测尺寸
   python onnx_to_rknn.py yolov8n.onnx --size 320x320         # 指定输入尺寸
-  python onnx_to_rknn.py yolov8n.onnx --dataset images/      # 用真实图片校准
+  python onnx_to_rknn.py yolov8n.onnx --dataset images/      # 用真实图片目录校准
+  python onnx_to_rknn.py yolov8n.onnx --dataset list.txt     # 用图片列表校准
   python onnx_to_rknn.py yolov8n.onnx -o output.rknn         # 指定输出路径
 """
 
@@ -422,10 +423,17 @@ def main():
     parser.add_argument("onnx_model", help="Path to ONNX model")
     parser.add_argument("--output", "-o", help="Output RKNN path (default: same name .rknn)")
     parser.add_argument("--size", help="Input size WxH, auto-detected if omitted")
-    parser.add_argument("--dataset", help="Calibration dataset directory")
+    parser.add_argument("--dataset", help="Calibration dataset directory or image list")
     parser.add_argument("--max-images", type=int, default=50,
                         help="Max calibration images (default: 50)")
     parser.add_argument("--platform", default="rv1106")
+    parser.add_argument("--quantized-algorithm", default="normal",
+                        choices=["normal", "mmse", "kl_divergence", "gdq"],
+                        help="RKNN quantized_algorithm (default: normal)")
+    parser.add_argument("--quantized-method", default="channel",
+                        help="RKNN quantized_method (default: channel)")
+    parser.add_argument("--optimization-level", type=int, default=3,
+                        help="RKNN optimization_level (default: 3)")
     args = parser.parse_args()
 
     if args.platform not in SUPPORTED_PLATFORMS:
@@ -460,7 +468,12 @@ def main():
     # mean_values/std_values: 不做归一化（图像数据已经是 [0,255] uint8 → int8）
     rknn = RKNN(verbose=True)
     rknn.config(mean_values=[[0, 0, 0]], std_values=[[255, 255, 255]],
+                quantized_algorithm=args.quantized_algorithm,
+                quantized_method=args.quantized_method,
+                optimization_level=args.optimization_level,
                 target_platform=args.platform)
+    print(f"Quantization: algorithm={args.quantized_algorithm} "
+          f"method={args.quantized_method} optimization_level={args.optimization_level}")
 
     onnx_to_load = onnx_path
 
@@ -529,10 +542,29 @@ def main():
     images = []
 
     if args.dataset:
-        ds = list(Path(args.dataset).glob("*.jpg")) + list(Path(args.dataset).glob("*.png"))
+        dataset_path = Path(args.dataset)
+        if dataset_path.is_file():
+            ds = []
+            for line in dataset_path.read_text().splitlines():
+                image_path = line.strip()
+                if not image_path or image_path.startswith("#"):
+                    continue
+                ds.append(Path(image_path))
+        else:
+            ds = sorted(dataset_path.glob("*.jpg")) \
+                + sorted(dataset_path.glob("*.jpeg")) \
+                + sorted(dataset_path.glob("*.png"))
         images = ds[:args.max_images] if args.max_images > 0 else ds
         if not images:
             print(f"Error: No images in {args.dataset}")
+            return 1
+        missing = [img for img in images if not img.exists()]
+        if missing:
+            print("Error: Calibration image paths not found:")
+            for img in missing[:20]:
+                print(f"  {img}")
+            if len(missing) > 20:
+                print(f"  ... {len(missing) - 20} more")
             return 1
     else:
         # 没有校准集时用随机图片（不建议用于生产环境）

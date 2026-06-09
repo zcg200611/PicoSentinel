@@ -77,6 +77,9 @@ void apply_value(AppConfig& config, const std::string& section, const std::strin
         if (key == "enable_save_image") config.alarm.enable_save_image = parse_bool(value);
         else if (key == "save_dir") config.alarm.save_dir = value;
         else if (key == "cooldown_seconds") config.alarm.cooldown_seconds = std::stoi(value);
+        else if (key == "enable_sample_image") config.alarm.enable_sample_image = parse_bool(value);
+        else if (key == "sample_dir") config.alarm.sample_dir = value;
+        else if (key == "sample_interval_seconds") config.alarm.sample_interval_seconds = std::stoi(value);
         else if (key == "enable_gpio") config.alarm.enable_gpio = parse_bool(value);
         else if (key == "gpio_chip") config.alarm.gpio_chip = value;
         else if (key == "gpio_line") config.alarm.gpio_line = std::stoi(value);

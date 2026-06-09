@@ -120,7 +120,7 @@ payload:
 {
   "device_id": "luckfox-001",
   "event_time": "2026-06-04T14:30:05+08:00",
-  "label": "person",
+  "label": "fire",
   "score": 0.78,
   "bbox": {"x": 76, "y": 0, "width": 198, "height": 240},
   "frame_index": 120,
